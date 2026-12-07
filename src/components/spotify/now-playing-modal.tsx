@@ -2,6 +2,7 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import React, { useState } from 'react';
 import {
+  ActivityIndicator,
   Modal,
   Pressable,
   ScrollView,
@@ -32,6 +33,9 @@ export function NowPlayingModal() {
     currentTrack,
     currentSourceTitle,
     isPlaying,
+    isBuffering,
+    elapsedSec,
+    totalSec,
     progressRatio,
     shuffle,
     repeatMode,
@@ -49,8 +53,7 @@ export function NowPlayingModal() {
 
   const liked = isTrackLiked(currentTrack.id);
   const artworkSize = Math.min(width - 48, 380);
-  const elapsedSec = Math.round(currentTrack.durationSec * progressRatio);
-  const remainingSec = Math.max(0, currentTrack.durationSec - elapsedSec);
+  const remainingSec = Math.max(0, totalSec - elapsedSec);
 
   return (
     <Modal
@@ -167,12 +170,16 @@ export function NowPlayingModal() {
             </Pressable>
 
             <Pressable onPress={togglePlay} style={styles.playCircle}>
-              <Ionicons
-                name={isPlaying ? 'pause' : 'play'}
-                size={30}
-                color="#000000"
-                style={!isPlaying ? styles.playIconOffset : undefined}
-              />
+              {isBuffering ? (
+                <ActivityIndicator size="small" color="#000000" />
+              ) : (
+                <Ionicons
+                  name={isPlaying ? 'pause' : 'play'}
+                  size={30}
+                  color="#000000"
+                  style={!isPlaying ? styles.playIconOffset : undefined}
+                />
+              )}
             </Pressable>
 
             <Pressable hitSlop={10} onPress={skipNext} style={styles.controlBtn}>

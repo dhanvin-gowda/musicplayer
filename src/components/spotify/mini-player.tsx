@@ -1,6 +1,5 @@
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
-import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { Artwork } from '@/components/spotify/artwork';
 import { MINI_PLAYER_HEIGHT, SpotifyColors } from '@/constants/spotify-theme';
@@ -10,6 +9,7 @@ export function MiniPlayer() {
   const {
     currentTrack,
     isPlaying,
+    isBuffering,
     progressRatio,
     isTrackLiked,
     togglePlay,
@@ -71,11 +71,15 @@ export function MiniPlayer() {
               togglePlay();
             }}
             style={styles.iconBtn}>
-            <Ionicons
-              name={isPlaying ? 'pause' : 'play'}
-              size={24}
-              color="#FFFFFF"
-            />
+            {isBuffering ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <Ionicons
+                name={isPlaying ? 'pause' : 'play'}
+                size={24}
+                color="#FFFFFF"
+              />
+            )}
           </Pressable>
         </View>
       </View>

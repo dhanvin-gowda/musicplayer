@@ -1,7 +1,7 @@
 import { Feather, Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter } from 'expo-router';
-import React, { type ComponentRef, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ComponentRef } from 'react';
 import {
   ActivityIndicator,
   Keyboard,
@@ -27,6 +27,7 @@ import {
 } from '@/data/mock-spotify';
 import {
   searchSuggestions,
+  type SearchMode,
   type SearchSuggestionItem,
   type SearchSuggestionResponse,
 } from '@/services/search-service';
@@ -59,6 +60,7 @@ export default function SearchScreen() {
 
   const [isSearchActive, setIsSearchActive] = useState(false);
   const [query, setQuery] = useState('');
+  const [searchMode, setSearchMode] = useState<SearchMode>('suggest');
   const [isLoading, setIsLoading] = useState(false);
   const [results, setResults] = useState<SearchSuggestionResponse>({
     querySuggestions: [],
@@ -80,24 +82,41 @@ export default function SearchScreen() {
     const controller = new AbortController();
     setIsLoading(true);
 
+    const delay = searchMode === 'search' ? 0 : 350;
     const timer = setTimeout(async () => {
-      const response = await searchSuggestions(trimmed, controller.signal);
+      const response = await searchSuggestions(trimmed, controller.signal, searchMode);
       if (!controller.signal.aborted) {
         setResults(response);
         setIsLoading(false);
       }
-    }, 350);
+    }, delay);
 
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [trimmed]);
+  }, [trimmed, searchMode]);
+
+  const handleQueryChange = (text: string) => {
+    setSearchMode('suggest');
+    setQuery(text);
+  };
+
+  const triggerFullSearch = (text?: string) => {
+    if (typeof text === 'string') {
+      setQuery(text);
+    }
+    setSearchMode('search');
+    Keyboard.dismiss();
+  };
 
   const enterSearchMode = (initialText?: string) => {
     setIsSearchActive(true);
     if (typeof initialText === 'string') {
+      setSearchMode('search');
       setQuery(initialText);
+    } else {
+      setSearchMode('suggest');
     }
     setTimeout(() => {
       inputRef.current?.focus();
@@ -107,6 +126,7 @@ export default function SearchScreen() {
   const exitSearchMode = () => {
     Keyboard.dismiss();
     setQuery('');
+    setSearchMode('suggest');
     setIsSearchActive(false);
   };
 
@@ -128,7 +148,14 @@ export default function SearchScreen() {
   const handleSelectItem = (item: SearchSuggestionItem) => {
     addToRecent(item);
     if (item.track) {
-      selectTrack(item.track, 'Search');
+      const resultQueue = results.items
+        .map((entry) => entry.track)
+        .filter((track): track is NonNullable<typeof track> => Boolean(track));
+      selectTrack(
+        item.track,
+        'Search',
+        resultQueue.length > 0 ? resultQueue : [item.track]
+      );
       return;
     }
     if (item.collectionId) {
@@ -247,7 +274,8 @@ export default function SearchScreen() {
                 ref={inputRef}
                 autoFocus
                 value={query}
-                onChangeText={setQuery}
+                onChangeText={handleQueryChange}
+                onSubmitEditing={() => triggerFullSearch()}
                 placeholder="What do you want to listen to?"
                 placeholderTextColor={SpotifyColors.textSecondary}
                 style={styles.activeSearchInput}
@@ -265,7 +293,7 @@ export default function SearchScreen() {
               ) : null}
 
               {query.length > 0 ? (
-                <Pressable hitSlop={10} onPress={() => setQuery('')} style={styles.clearBtn}>
+                <Pressable hitSlop={10} onPress={() => handleQueryChange('')} style={styles.clearBtn}>
                   <Ionicons name="close" size={20} color="#FFFFFF" />
                 </Pressable>
               ) : (
@@ -319,7 +347,7 @@ export default function SearchScreen() {
                     {results.querySuggestions.map((suggestion) => (
                       <Pressable
                         key={suggestion}
-                        onPress={() => setQuery(suggestion)}
+                        onPress={() => triggerFullSearch(suggestion)}
                         style={({ pressed }) => [
                           styles.querySuggestionRow,
                           pressed && styles.rowPressed,
@@ -332,11 +360,18 @@ export default function SearchScreen() {
                         <Text numberOfLines={1} style={styles.querySuggestionText}>
                           {suggestion}
                         </Text>
-                        <Feather
-                          name="arrow-up-left"
-                          size={18}
-                          color={SpotifyColors.textSecondary}
-                        />
+                        <Pressable
+                          hitSlop={10}
+                          onPress={(e) => {
+                            e.stopPropagation();
+                            handleQueryChange(suggestion);
+                          }}>
+                          <Feather
+                            name="arrow-up-left"
+                            size={18}
+                            color={SpotifyColors.textSecondary}
+                          />
+                        </Pressable>
                       </Pressable>
                     ))}
                   </View>

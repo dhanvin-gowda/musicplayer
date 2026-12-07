@@ -56,7 +56,7 @@ export default function PlaylistDetailScreen() {
     if (isCollectionActive) {
       togglePlay();
     } else if (tracks.length > 0) {
-      selectTrack(tracks[0], collection.title);
+      selectTrack(tracks[0], collection.title, tracks);
     }
   };
 
@@ -179,7 +179,7 @@ export default function PlaylistDetailScreen() {
               key={track.id}
               track={track}
               isActive={currentTrack.id === track.id}
-              onPress={() => selectTrack(track, collection.title)}
+              onPress={() => selectTrack(track, collection.title, tracks)}
             />
           ))}
         </View>
