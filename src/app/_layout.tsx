@@ -1,3 +1,5 @@
+import '@/polyfills/innertube-polyfills';
+
 import { DarkTheme, ThemeProvider, Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { StyleSheet } from 'react-native';

@@ -36,6 +36,7 @@ export interface SpotifyTrack {
   album: string;
   durationLabel: string;
   durationSec: number;
+  audioUrl?: string;
   explicit?: boolean;
   cover: CoverConfig;
   lyricsPreview: string[];
