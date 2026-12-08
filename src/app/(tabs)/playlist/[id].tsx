@@ -11,19 +11,20 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { Artwork } from '@/components/spotify/artwork';
-import { TrackRow } from '@/components/spotify/track-row';
+import { Artwork } from '@/components/apple-music/artwork';
+import { LiquidGlassSurface } from '@/components/apple-music/liquid-glass-surface';
+import { TrackRow } from '@/components/apple-music/track-row';
 import {
+  AppleColors,
   BOTTOM_OVERLAY_HEIGHT,
-  SpotifyColors,
-} from '@/constants/spotify-theme';
-import { usePlayerUI } from '@/context/player-ui-context';
+} from '@/constants/apple-music-theme';
 import {
   getTrackById,
   MOCK_COLLECTIONS,
 } from '@/data/mock-spotify';
+import { useAudioPlayer } from '@/hooks/useAudioPlayer';
 
-export default function PlaylistDetailScreen() {
+export default function AppleMusicPlaylistDetailScreen() {
   const { id } = useLocalSearchParams<{ id?: string }>();
   const insets = useSafeAreaInsets();
   const router = useRouter();
@@ -34,7 +35,7 @@ export default function PlaylistDetailScreen() {
     selectTrack,
     togglePlay,
     toggleShuffle,
-  } = usePlayerUI();
+  } = useAudioPlayer();
 
   const [isSaved, setIsSaved] = useState(false);
 
@@ -51,12 +52,24 @@ export default function PlaylistDetailScreen() {
   );
 
   const isCollectionActive = tracks.some((t) => t.id === currentTrack.id);
+  const isAlbum = collection.kind === 'album';
+  const isArtist = collection.kind === 'artist';
 
-  const handleMainPlayPress = () => {
+  const handlePlayPress = () => {
     if (isCollectionActive) {
       togglePlay();
     } else if (tracks.length > 0) {
       selectTrack(tracks[0], collection.title, tracks);
+    }
+  };
+
+  const handleShufflePress = () => {
+    if (!shuffle) {
+      toggleShuffle();
+    }
+    if (tracks.length > 0) {
+      const randomIndex = Math.floor(Math.random() * tracks.length);
+      selectTrack(tracks[randomIndex], collection.title, tracks);
     }
   };
 
@@ -65,123 +78,134 @@ export default function PlaylistDetailScreen() {
       <ScrollView
         showsVerticalScrollIndicator={false}
         contentContainerStyle={{
-          paddingBottom: BOTTOM_OVERLAY_HEIGHT + insets.bottom + 18,
+          paddingBottom: BOTTOM_OVERLAY_HEIGHT + insets.bottom + 24,
         }}>
-        {/* Top Gradient Header */}
+        {/* Top Ambient Header */}
         <LinearGradient
-          colors={[collection.cover.accentColor, '#1A1A1A', SpotifyColors.background]}
-          locations={[0, 0.58, 1]}
+          colors={[collection.cover.accentColor, '#17171B', AppleColors.background]}
+          locations={[0, 0.56, 1]}
           style={[
             styles.heroSection,
-            { paddingTop: Math.max(insets.top, 14) + 8 },
+            { paddingTop: Math.max(insets.top, 14) + 6 },
           ]}>
-          <Pressable
-            hitSlop={12}
-            onPress={() => router.back()}
-            style={styles.backBtn}>
-            <Ionicons name="chevron-back" size={26} color="#FFFFFF" />
-          </Pressable>
+          {/* Top Navigation Actions */}
+          <View style={styles.navBar}>
+            <Pressable hitSlop={10} onPress={() => router.back()}>
+              <LiquidGlassSurface
+                borderRadius={18}
+                variant="clear"
+                interactive
+                style={styles.navCircle}
+                contentStyle={styles.navCircleContent}>
+                <Ionicons name="chevron-back" size={20} color="#FFFFFF" />
+              </LiquidGlassSurface>
+            </Pressable>
 
+            <View style={styles.navRightGroup}>
+              <Pressable hitSlop={10} onPress={() => setIsSaved((prev) => !prev)}>
+                <LiquidGlassSurface
+                  borderRadius={18}
+                  variant="clear"
+                  interactive
+                  style={styles.navCircle}
+                  contentStyle={styles.navCircleContent}>
+                  <Ionicons
+                    name={isSaved ? 'checkmark' : 'add'}
+                    size={21}
+                    color={isSaved ? AppleColors.accentBright : '#FFFFFF'}
+                  />
+                </LiquidGlassSurface>
+              </Pressable>
+
+              <Pressable hitSlop={10} onPress={handlePlayPress}>
+                <LiquidGlassSurface
+                  borderRadius={18}
+                  variant="clear"
+                  interactive
+                  style={styles.navCircle}
+                  contentStyle={styles.navCircleContent}>
+                  <Ionicons name="ellipsis-horizontal" size={18} color="#FFFFFF" />
+                </LiquidGlassSurface>
+              </Pressable>
+            </View>
+          </View>
+
+          {/* Centered Hero Artwork */}
           <View style={styles.coverWrap}>
             <View style={styles.coverShadow}>
               <Artwork
                 cover={collection.cover}
-                size={220}
-                rounded={collection.kind === 'artist'}
-                borderRadius={collection.kind === 'artist' ? 110 : 6}
+                size={236}
+                rounded={isArtist}
+                borderRadius={isArtist ? 118 : 12}
               />
             </View>
           </View>
 
-          <Text style={styles.title}>{collection.title}</Text>
+          {/* Centered Apple Music Metadata */}
+          <View style={styles.centeredMeta}>
+            <Text style={styles.title}>{collection.title}</Text>
+            <Text style={styles.creatorLink}>{collection.creator}</Text>
+            <Text style={styles.metaEyebrow}>
+              {(collection.genre ?? collection.kind).toUpperCase()} • {collection.year ?? '2026'}
+            </Text>
+          </View>
+
+          {/* Split Play & Shuffle Pills */}
+          <View style={styles.splitActions}>
+            <Pressable
+              onPress={handlePlayPress}
+              style={({ pressed }) => [
+                styles.actionPill,
+                pressed && styles.actionPillPressed,
+              ]}>
+              <Ionicons
+                name={isCollectionActive && isPlaying ? 'pause' : 'play'}
+                size={18}
+                color={AppleColors.accentBright}
+              />
+              <Text style={styles.actionPillText}>
+                {isCollectionActive && isPlaying ? 'Pause' : 'Play'}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={handleShufflePress}
+              style={({ pressed }) => [
+                styles.actionPill,
+                pressed && styles.actionPillPressed,
+              ]}>
+              <Ionicons
+                name="shuffle"
+                size={19}
+                color={AppleColors.accentBright}
+              />
+              <Text style={styles.actionPillText}>Shuffle</Text>
+            </Pressable>
+          </View>
+
           <Text style={styles.description}>{collection.description}</Text>
-
-          <View style={styles.creatorRow}>
-            {collection.creatorBadge ? (
-              <View style={styles.spotifyBadge}>
-                <Ionicons name="musical-notes" size={12} color="#000000" />
-              </View>
-            ) : (
-              <View style={styles.userBadge}>
-                <Text style={styles.userBadgeText}>
-                  {collection.creator.slice(0, 1).toUpperCase()}
-                </Text>
-              </View>
-            )}
-            <Text style={styles.creatorName}>{collection.creator}</Text>
-          </View>
-
-          <Text style={styles.stats}>
-            {collection.savesLabel} • {collection.runtimeLabel}
-          </Text>
-
-          {/* Action Bar */}
-          <View style={styles.actionRow}>
-            <View style={styles.actionLeft}>
-              <View style={styles.miniPreview}>
-                <Artwork cover={collection.cover} size={32} borderRadius={4} />
-              </View>
-
-              <Pressable
-                hitSlop={8}
-                onPress={() => setIsSaved((prev) => !prev)}
-                style={styles.actionIconBtn}>
-                <Ionicons
-                  name={isSaved ? 'checkmark-circle' : 'add-circle-outline'}
-                  size={26}
-                  color={isSaved ? SpotifyColors.greenBright : SpotifyColors.textSecondary}
-                />
-              </Pressable>
-
-              <Pressable hitSlop={8} style={styles.actionIconBtn}>
-                <Ionicons
-                  name="arrow-down-circle-outline"
-                  size={26}
-                  color={SpotifyColors.textSecondary}
-                />
-              </Pressable>
-
-              <Pressable hitSlop={8} style={styles.actionIconBtn}>
-                <Ionicons
-                  name="ellipsis-vertical"
-                  size={20}
-                  color={SpotifyColors.textSecondary}
-                />
-              </Pressable>
-            </View>
-
-            <View style={styles.actionRight}>
-              <Pressable hitSlop={8} onPress={toggleShuffle} style={styles.shuffleBtn}>
-                <Ionicons
-                  name="shuffle"
-                  size={24}
-                  color={shuffle ? SpotifyColors.greenBright : SpotifyColors.textSecondary}
-                />
-                {shuffle ? <View style={styles.shuffleDot} /> : null}
-              </Pressable>
-
-              <Pressable onPress={handleMainPlayPress} style={styles.playButton}>
-                <Ionicons
-                  name={isCollectionActive && isPlaying ? 'pause' : 'play'}
-                  size={24}
-                  color="#000000"
-                  style={!(isCollectionActive && isPlaying) ? styles.playOffset : undefined}
-                />
-              </Pressable>
-            </View>
-          </View>
         </LinearGradient>
 
         {/* Track List */}
         <View style={styles.trackList}>
-          {tracks.map((track) => (
+          {tracks.map((track, idx) => (
             <TrackRow
-              key={track.id}
+              key={`${collection.id}-${track.id}-${idx}`}
               track={track}
-              isActive={currentTrack.id === track.id}
+              trackNumber={isAlbum ? idx + 1 : undefined}
+              showArtwork={!isAlbum}
+              isActive={track.id === currentTrack.id}
+              isPlaying={isPlaying && track.id === currentTrack.id}
               onPress={() => selectTrack(track, collection.title, tracks)}
             />
           ))}
+        </View>
+
+        <View style={styles.footerMeta}>
+          <Text style={styles.footerText}>
+            {tracks.length} Songs • {collection.runtimeLabel}
+          </Text>
         </View>
       </ScrollView>
     </View>
@@ -191,131 +215,112 @@ export default function PlaylistDetailScreen() {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: SpotifyColors.background,
+    backgroundColor: AppleColors.background,
   },
   heroSection: {
-    paddingHorizontal: 16,
-    paddingBottom: 14,
+    paddingHorizontal: 18,
+    paddingBottom: 16,
   },
-  backBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 8,
-  },
-  coverWrap: {
-    alignItems: 'center',
-    marginBottom: 20,
-  },
-  coverShadow: {
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 12 },
-    shadowOpacity: 0.48,
-    shadowRadius: 18,
-    elevation: 12,
-  },
-  title: {
-    color: SpotifyColors.textPrimary,
-    fontSize: 24,
-    fontWeight: '800',
-    letterSpacing: -0.5,
-  },
-  description: {
-    color: SpotifyColors.textSecondary,
-    fontSize: 13,
-    lineHeight: 18,
-    marginTop: 6,
-  },
-  creatorRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginTop: 10,
-  },
-  spotifyBadge: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    backgroundColor: SpotifyColors.greenBright,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  userBadge: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    backgroundColor: '#F59E0B',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  userBadgeText: {
-    color: '#000000',
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  creatorName: {
-    color: SpotifyColors.textPrimary,
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  stats: {
-    color: SpotifyColors.textSecondary,
-    fontSize: 12.5,
-    fontWeight: '500',
-    marginTop: 8,
-  },
-  actionRow: {
+  navBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginTop: 14,
+    marginBottom: 14,
   },
-  actionLeft: {
+  navRightGroup: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 14,
+    gap: 10,
   },
-  miniPreview: {
-    borderWidth: 1.5,
-    borderColor: 'rgba(255,255,255,0.45)',
-    borderRadius: 6,
-    padding: 2,
-  },
-  actionIconBtn: {
-    padding: 2,
-  },
-  actionRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 16,
-  },
-  shuffleBtn: {
-    alignItems: 'center',
-    justifyContent: 'center',
+  navCircle: {
+    width: 36,
     height: 36,
   },
-  shuffleDot: {
-    position: 'absolute',
-    bottom: 1,
-    width: 4,
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: SpotifyColors.greenBright,
-  },
-  playButton: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    backgroundColor: SpotifyColors.greenBright,
+  navCircleContent: {
+    width: 36,
+    height: 36,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  playOffset: {
-    marginLeft: 3,
+  coverWrap: {
+    alignItems: 'center',
+    marginBottom: 18,
+  },
+  coverShadow: {
+    shadowColor: '#000',
+    shadowOpacity: 0.52,
+    shadowRadius: 24,
+    shadowOffset: { width: 0, height: 14 },
+    elevation: 16,
+  },
+  centeredMeta: {
+    alignItems: 'center',
+    gap: 4,
+  },
+  title: {
+    color: AppleColors.textPrimary,
+    fontSize: 23,
+    fontWeight: '800',
+    letterSpacing: -0.4,
+    textAlign: 'center',
+  },
+  creatorLink: {
+    color: AppleColors.accentBright,
+    fontSize: 18,
+    fontWeight: '500',
+    textAlign: 'center',
+  },
+  metaEyebrow: {
+    color: AppleColors.textSecondary,
+    fontSize: 11.5,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    marginTop: 2,
+  },
+  splitActions: {
+    flexDirection: 'row',
+    gap: 12,
+    marginTop: 18,
+  },
+  actionPill: {
+    flex: 1,
+    height: 46,
+    borderRadius: 12,
+    backgroundColor: AppleColors.surface,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: AppleColors.borderSubtle,
+  },
+  actionPillPressed: {
+    opacity: 0.72,
+    transform: [{ scale: 0.985 }],
+  },
+  actionPillText: {
+    color: AppleColors.accentBright,
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  description: {
+    color: AppleColors.textSecondary,
+    fontSize: 13.5,
+    lineHeight: 19,
+    textAlign: 'center',
+    marginTop: 14,
+    paddingHorizontal: 8,
   },
   trackList: {
-    paddingTop: 4,
+    marginTop: 6,
+  },
+  footerMeta: {
+    paddingHorizontal: 18,
+    paddingTop: 18,
+  },
+  footerText: {
+    color: AppleColors.textMuted,
+    fontSize: 13,
+    fontWeight: '500',
   },
 });

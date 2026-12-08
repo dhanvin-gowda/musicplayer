@@ -1,5 +1,5 @@
 /**
- * Spotify visual design tokens (dark-first).
+ * Spotify / Apple Liquid Glass visual design tokens (dark-first).
  */
 export const SpotifyColors = {
   background: '#121212',
@@ -20,6 +20,21 @@ export const SpotifyColors = {
   explicitBadgeText: '#121212',
 } as const;
 
-export const TAB_BAR_CONTENT_HEIGHT = 56;
-export const MINI_PLAYER_HEIGHT = 58;
-export const BOTTOM_OVERLAY_HEIGHT = TAB_BAR_CONTENT_HEIGHT + MINI_PLAYER_HEIGHT + 18;
+export const GlassTokens = {
+  darkTint: 'rgba(26, 26, 32, 0.62)',
+  pillTint: 'rgba(36, 36, 44, 0.64)',
+  clearTint: 'rgba(255, 255, 255, 0.10)',
+  luminousActiveFill: 'rgba(255, 255, 255, 0.22)',
+  luminousSoftFill: 'rgba(255, 255, 255, 0.14)',
+  luminousBrightFill: 'rgba(255, 255, 255, 0.30)',
+  borderRim: 'rgba(255, 255, 255, 0.24)',
+  borderRimBright: 'rgba(255, 255, 255, 0.38)',
+  borderInner: 'rgba(255, 255, 255, 0.08)',
+  specularStart: 'rgba(255, 255, 255, 0.22)',
+  specularMid: 'rgba(255, 255, 255, 0.03)',
+  specularEnd: 'rgba(255, 255, 255, 0.11)',
+} as const;
+
+export const TAB_BAR_CONTENT_HEIGHT = 60;
+export const MINI_PLAYER_HEIGHT = 62;
+export const BOTTOM_OVERLAY_HEIGHT = TAB_BAR_CONTENT_HEIGHT + MINI_PLAYER_HEIGHT + 30;

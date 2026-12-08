@@ -14,8 +14,13 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Artwork } from '@/components/spotify/artwork';
-import { SpotifyColors } from '@/constants/spotify-theme';
-import { usePlayerUI } from '@/context/player-ui-context';
+import {
+  LiquidGlassGroup,
+  LiquidGlassSurface,
+  hexWithAlpha,
+} from '@/components/spotify/liquid-glass-surface';
+import { GlassTokens } from '@/constants/spotify-theme';
+import { useAudioPlayer } from '@/hooks/useAudioPlayer';
 
 function formatSeconds(sec: number): string {
   const safe = Math.max(0, Math.floor(sec));
@@ -28,6 +33,7 @@ export function NowPlayingModal() {
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const [barWidth, setBarWidth] = useState(1);
+  const [volumeWidth, setVolumeWidth] = useState(1);
 
   const {
     currentTrack,
@@ -37,22 +43,26 @@ export function NowPlayingModal() {
     elapsedSec,
     totalSec,
     progressRatio,
+    volume,
     shuffle,
     repeatMode,
     isNowPlayingOpen,
+    error,
     isTrackLiked,
     togglePlay,
     toggleLike,
     toggleShuffle,
     cycleRepeat,
     setProgressRatio,
+    setVolume,
     skipNext,
     skipPrevious,
     closeNowPlaying,
-  } = usePlayerUI();
+    clearError,
+  } = useAudioPlayer();
 
   const liked = isTrackLiked(currentTrack.id);
-  const artworkSize = Math.min(width - 48, 380);
+  const artworkSize = Math.min(width - 52, 372);
   const remainingSec = Math.max(0, totalSec - elapsedSec);
 
   return (
@@ -64,8 +74,12 @@ export function NowPlayingModal() {
       onRequestClose={closeNowPlaying}>
       <View style={styles.root}>
         <LinearGradient
-          colors={[currentTrack.cover.accentColor, '#191414', '#0E0E0E']}
-          locations={[0, 0.58, 1]}
+          colors={[
+            hexWithAlpha(currentTrack.cover.accentColor, 0.9),
+            '#18181D',
+            '#0B0B0E',
+          ]}
+          locations={[0, 0.56, 1]}
           style={StyleSheet.absoluteFill}
         />
 
@@ -74,36 +88,65 @@ export function NowPlayingModal() {
           contentContainerStyle={[
             styles.scrollContent,
             {
-              paddingTop: Math.max(insets.top, 16) + 4,
+              paddingTop: Math.max(insets.top, 14) + 6,
               paddingBottom: Math.max(insets.bottom, 24) + 16,
             },
           ]}>
-          {/* Top header */}
-          <View style={styles.header}>
-            <Pressable hitSlop={12} onPress={closeNowPlaying} style={styles.headerBtn}>
-              <Ionicons name="chevron-down" size={26} color="#FFFFFF" />
+          {/* iPhone modal grabber pill */}
+          <View style={styles.grabberWrap}>
+            <View style={styles.grabberPill} />
+          </View>
+
+          {/* Top Liquid Glass header */}
+          <LiquidGlassGroup spacing={10} style={styles.header}>
+            <Pressable
+              hitSlop={10}
+              onPress={closeNowPlaying}
+              style={({ pressed }) => [pressed && styles.pressedFade]}>
+              <LiquidGlassSurface
+                borderRadius={20}
+                tintColor={GlassTokens.darkTint}
+                interactive
+                style={styles.headerGlassCircle}>
+                <Ionicons name="chevron-down" size={22} color="#FFFFFF" />
+              </LiquidGlassSurface>
             </Pressable>
 
-            <View style={styles.headerCenter}>
-              <Text style={styles.playingFromLabel}>PLAYING FROM PLAYLIST</Text>
+            <LiquidGlassSurface
+              borderRadius={18}
+              tintColor={GlassTokens.darkTint}
+              style={styles.headerSourcePill}>
+              <Text style={styles.playingFromLabel}>PLAYING FROM</Text>
               <Text numberOfLines={1} style={styles.sourceTitle}>
                 {currentSourceTitle}
               </Text>
-            </View>
+            </LiquidGlassSurface>
 
-            <Pressable hitSlop={12} style={styles.headerBtn}>
-              <Ionicons name="ellipsis-horizontal" size={22} color="#FFFFFF" />
+            <Pressable
+              hitSlop={10}
+              style={({ pressed }) => [pressed && styles.pressedFade]}>
+              <LiquidGlassSurface
+                borderRadius={20}
+                tintColor={GlassTokens.darkTint}
+                interactive
+                style={styles.headerGlassCircle}>
+                <Ionicons name="ellipsis-horizontal" size={20} color="#FFFFFF" />
+              </LiquidGlassSurface>
             </Pressable>
-          </View>
+          </LiquidGlassGroup>
 
-          {/* Large Artwork */}
+          {/* Large Rounded iPhone Artwork */}
           <View style={styles.artworkWrap}>
-            <View style={styles.artworkShadow}>
-              <Artwork cover={currentTrack.cover} size={artworkSize} borderRadius={8} />
+            <View
+              style={[
+                styles.artworkShadow,
+                !isPlaying && styles.artworkPausedScale,
+              ]}>
+              <Artwork cover={currentTrack.cover} size={artworkSize} borderRadius={20} />
             </View>
           </View>
 
-          {/* Song Metadata & Liked button */}
+          {/* Song Metadata & Monochrome Liked pill */}
           <View style={styles.metaRow}>
             <View style={styles.metaText}>
               <Text numberOfLines={1} style={styles.trackTitle}>
@@ -114,12 +157,26 @@ export function NowPlayingModal() {
               </Text>
             </View>
 
-            <Pressable hitSlop={10} onPress={() => toggleLike(currentTrack.id)}>
-              <Ionicons
-                name={liked ? 'checkmark-circle' : 'add-circle-outline'}
-                size={30}
-                color={liked ? SpotifyColors.greenBright : '#FFFFFF'}
-              />
+            <Pressable
+              hitSlop={10}
+              onPress={() => toggleLike(currentTrack.id)}
+              style={({ pressed }) => [pressed && styles.pressedFade]}>
+              <LiquidGlassSurface
+                borderRadius={20}
+                tintColor={
+                  liked ? GlassTokens.luminousActiveFill : GlassTokens.darkTint
+                }
+                borderColor={
+                  liked ? GlassTokens.borderRimBright : GlassTokens.borderRim
+                }
+                interactive
+                style={styles.likeCircle}>
+                <Ionicons
+                  name={liked ? 'checkmark' : 'add'}
+                  size={22}
+                  color="#FFFFFF"
+                />
+              </LiquidGlassSurface>
             </Pressable>
           </View>
 
@@ -154,43 +211,78 @@ export function NowPlayingModal() {
             </View>
           </View>
 
-          {/* Playback Controls */}
-          <View style={styles.controlsRow}>
-            <Pressable hitSlop={10} onPress={toggleShuffle} style={styles.controlSideBtn}>
+          {/* Liquid Glass Playback Controls */}
+          <LiquidGlassGroup spacing={12} style={styles.controlsRow}>
+            <Pressable
+              hitSlop={10}
+              onPress={toggleShuffle}
+              style={({ pressed }) => [
+                styles.controlSideBtn,
+                shuffle && styles.controlPillActive,
+                pressed && styles.pressedFade,
+              ]}>
               <Ionicons
                 name="shuffle"
-                size={24}
-                color={shuffle ? SpotifyColors.greenBright : '#FFFFFF'}
+                size={21}
+                color={shuffle ? '#FFFFFF' : 'rgba(255,255,255,0.68)'}
               />
               {shuffle ? <View style={styles.activeDot} /> : null}
             </Pressable>
 
-            <Pressable hitSlop={10} onPress={skipPrevious} style={styles.controlBtn}>
-              <Ionicons name="play-skip-back" size={32} color="#FFFFFF" />
+            <Pressable
+              hitSlop={10}
+              onPress={skipPrevious}
+              style={({ pressed }) => [
+                styles.controlBtn,
+                pressed && styles.controlBtnPressed,
+              ]}>
+              <Ionicons name="play-skip-back" size={30} color="#FFFFFF" />
             </Pressable>
 
-            <Pressable onPress={togglePlay} style={styles.playCircle}>
-              {isBuffering ? (
-                <ActivityIndicator size="small" color="#000000" />
-              ) : (
-                <Ionicons
-                  name={isPlaying ? 'pause' : 'play'}
-                  size={30}
-                  color="#000000"
-                  style={!isPlaying ? styles.playIconOffset : undefined}
-                />
-              )}
+            <Pressable
+              onPress={togglePlay}
+              style={({ pressed }) => [pressed && styles.playOrbPressed]}>
+              <LiquidGlassSurface
+                borderRadius={36}
+                tintColor={GlassTokens.luminousBrightFill}
+                borderColor={GlassTokens.borderRimBright}
+                interactive
+                style={styles.playCircle}>
+                {isBuffering ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Ionicons
+                    name={isPlaying ? 'pause' : 'play'}
+                    size={30}
+                    color="#FFFFFF"
+                    style={!isPlaying ? styles.playIconOffset : undefined}
+                  />
+                )}
+              </LiquidGlassSurface>
             </Pressable>
 
-            <Pressable hitSlop={10} onPress={skipNext} style={styles.controlBtn}>
-              <Ionicons name="play-skip-forward" size={32} color="#FFFFFF" />
+            <Pressable
+              hitSlop={10}
+              onPress={skipNext}
+              style={({ pressed }) => [
+                styles.controlBtn,
+                pressed && styles.controlBtnPressed,
+              ]}>
+              <Ionicons name="play-skip-forward" size={30} color="#FFFFFF" />
             </Pressable>
 
-            <Pressable hitSlop={10} onPress={cycleRepeat} style={styles.controlSideBtn}>
+            <Pressable
+              hitSlop={10}
+              onPress={cycleRepeat}
+              style={({ pressed }) => [
+                styles.controlSideBtn,
+                repeatMode !== 'off' && styles.controlPillActive,
+                pressed && styles.pressedFade,
+              ]}>
               <Ionicons
                 name="repeat"
-                size={24}
-                color={repeatMode !== 'off' ? SpotifyColors.greenBright : '#FFFFFF'}
+                size={21}
+                color={repeatMode !== 'off' ? '#FFFFFF' : 'rgba(255,255,255,0.68)'}
               />
               {repeatMode === 'one' ? (
                 <Text style={styles.repeatOneTag}>1</Text>
@@ -198,38 +290,115 @@ export function NowPlayingModal() {
                 <View style={styles.activeDot} />
               ) : null}
             </Pressable>
-          </View>
+          </LiquidGlassGroup>
 
-          {/* Utility Footer */}
-          <View style={styles.utilityRow}>
-            <Pressable hitSlop={10} style={styles.utilityBtn}>
-              <MaterialCommunityIcons
-                name="speaker-wireless"
-                size={20}
-                color="rgba(255,255,255,0.85)"
+          {/* Error feedback banner */}
+          {error ? (
+            <Pressable onPress={clearError}>
+              <LiquidGlassSurface
+                borderRadius={16}
+                tintColor="rgba(185, 28, 28, 0.36)"
+                borderColor="rgba(248, 113, 113, 0.45)"
+                style={styles.errorBanner}>
+                <Ionicons name="alert-circle-outline" size={16} color="#FCA5A5" />
+                <Text numberOfLines={2} style={styles.errorText}>
+                  {error}
+                </Text>
+                <Ionicons name="close" size={16} color="rgba(255,255,255,0.78)" />
+              </LiquidGlassSurface>
+            </Pressable>
+          ) : null}
+
+          {/* Frosted Glass Volume Capsule */}
+          <LiquidGlassSurface
+            borderRadius={20}
+            tintColor={GlassTokens.darkTint}
+            style={styles.volumeCard}>
+            <Pressable
+              hitSlop={8}
+              onPress={() => setVolume(volume > 0 ? 0 : 1)}>
+              <Ionicons
+                name={
+                  volume === 0
+                    ? 'volume-mute'
+                    : volume < 0.5
+                      ? 'volume-low'
+                      : 'volume-high'
+                }
+                size={18}
+                color="rgba(255,255,255,0.86)"
               />
+            </Pressable>
+            <Pressable
+              onLayout={(e) => setVolumeWidth(Math.max(1, e.nativeEvent.layout.width))}
+              onPress={(e) => setVolume(e.nativeEvent.locationX / volumeWidth)}
+              style={styles.volumeHitArea}>
+              <View style={styles.volumeTrack}>
+                <View
+                  style={[
+                    styles.volumeFill,
+                    { width: `${Math.round(volume * 100)}%` },
+                  ]}
+                />
+              </View>
+            </Pressable>
+          </LiquidGlassSurface>
+
+          {/* Utility Glass Pills */}
+          <LiquidGlassGroup spacing={10} style={styles.utilityRow}>
+            <Pressable
+              hitSlop={8}
+              style={({ pressed }) => [pressed && styles.pressedFade]}>
+              <LiquidGlassSurface
+                borderRadius={18}
+                tintColor={GlassTokens.darkTint}
+                interactive
+                style={styles.utilityPill}>
+                <MaterialCommunityIcons
+                  name="speaker-wireless"
+                  size={18}
+                  color="rgba(255,255,255,0.88)"
+                />
+              </LiquidGlassSurface>
             </Pressable>
 
             <View style={styles.utilityRight}>
-              <Pressable hitSlop={10} style={styles.utilityBtn}>
-                <Ionicons name="share-outline" size={20} color="rgba(255,255,255,0.85)" />
+              <Pressable
+                hitSlop={8}
+                style={({ pressed }) => [pressed && styles.pressedFade]}>
+                <LiquidGlassSurface
+                  borderRadius={18}
+                  tintColor={GlassTokens.darkTint}
+                  interactive
+                  style={styles.utilityPill}>
+                  <Ionicons name="share-outline" size={18} color="rgba(255,255,255,0.88)" />
+                </LiquidGlassSurface>
               </Pressable>
-              <Pressable hitSlop={10} style={styles.utilityBtn}>
-                <MaterialCommunityIcons
-                  name="playlist-play"
-                  size={24}
-                  color="rgba(255,255,255,0.85)"
-                />
+              <Pressable
+                hitSlop={8}
+                style={({ pressed }) => [pressed && styles.pressedFade]}>
+                <LiquidGlassSurface
+                  borderRadius={18}
+                  tintColor={GlassTokens.darkTint}
+                  interactive
+                  style={styles.utilityPill}>
+                  <MaterialCommunityIcons
+                    name="playlist-play"
+                    size={21}
+                    color="rgba(255,255,255,0.88)"
+                  />
+                </LiquidGlassSurface>
               </Pressable>
             </View>
-          </View>
+          </LiquidGlassGroup>
 
-          {/* Spotify Lyrics Preview Card */}
-          <View
-            style={[
-              styles.lyricsCard,
-              { backgroundColor: currentTrack.cover.accentColor },
-            ]}>
+          {/* Translucent Glass Lyrics Card */}
+          <LiquidGlassSurface
+            borderRadius={22}
+            tintColor={GlassTokens.darkTint}
+            accentTintColor={currentTrack.cover.accentColor}
+            accentTintAlpha={0.28}
+            style={styles.lyricsCard}>
             <View style={styles.lyricsHeader}>
               <Text style={styles.lyricsHeading}>Lyrics</Text>
               <View style={styles.lyricsPill}>
@@ -248,7 +417,7 @@ export function NowPlayingModal() {
                 </Text>
               ))}
             </View>
-          </View>
+          </LiquidGlassSurface>
         </ScrollView>
       </View>
     </Modal>
@@ -258,51 +427,70 @@ export function NowPlayingModal() {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: '#121212',
+    backgroundColor: '#0E0E12',
   },
   scrollContent: {
     paddingHorizontal: 24,
+  },
+  grabberWrap: {
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  grabberPill: {
+    width: 38,
+    height: 5,
+    borderRadius: 3,
+    backgroundColor: 'rgba(255, 255, 255, 0.34)',
+  },
+  pressedFade: {
+    opacity: 0.78,
   },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 10,
     marginBottom: 24,
   },
-  headerBtn: {
-    width: 36,
-    height: 36,
+  headerGlassCircle: {
+    width: 40,
+    height: 40,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  headerCenter: {
+  headerSourcePill: {
     flex: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
     alignItems: 'center',
-    paddingHorizontal: 8,
+    justifyContent: 'center',
   },
   playingFromLabel: {
-    color: 'rgba(255,255,255,0.75)',
-    fontSize: 10,
+    color: 'rgba(255, 255, 255, 0.62)',
+    fontSize: 9.5,
     fontWeight: '700',
-    letterSpacing: 1.2,
+    letterSpacing: 1.1,
   },
   sourceTitle: {
     color: '#FFFFFF',
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: '700',
-    marginTop: 2,
+    marginTop: 1,
   },
   artworkWrap: {
     alignItems: 'center',
     marginBottom: 28,
   },
   artworkShadow: {
-    borderRadius: 8,
+    borderRadius: 20,
     shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 14 },
-    shadowOpacity: 0.45,
-    shadowRadius: 20,
-    elevation: 14,
+    shadowOffset: { width: 0, height: 18 },
+    shadowOpacity: 0.5,
+    shadowRadius: 28,
+    elevation: 16,
+  },
+  artworkPausedScale: {
+    transform: [{ scale: 0.95 }],
   },
   metaRow: {
     flexDirection: 'row',
@@ -321,35 +509,45 @@ const styles = StyleSheet.create({
     letterSpacing: -0.4,
   },
   artistName: {
-    color: 'rgba(255,255,255,0.75)',
+    color: 'rgba(255, 255, 255, 0.72)',
     fontSize: 16,
     fontWeight: '500',
     marginTop: 3,
   },
+  likeCircle: {
+    width: 40,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   scrubberSection: {
-    marginBottom: 16,
+    marginBottom: 18,
   },
   scrubberHitArea: {
     paddingVertical: 10,
   },
   scrubberTrack: {
-    height: 4,
-    backgroundColor: 'rgba(255,255,255,0.24)',
-    borderRadius: 2,
+    height: 5,
+    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+    borderRadius: 3,
     justifyContent: 'center',
   },
   scrubberFill: {
     height: '100%',
     backgroundColor: '#FFFFFF',
-    borderRadius: 2,
+    borderRadius: 3,
   },
   scrubberThumb: {
     position: 'absolute',
-    width: 12,
-    height: 12,
-    borderRadius: 6,
+    width: 14,
+    height: 14,
+    borderRadius: 7,
     backgroundColor: '#FFFFFF',
-    marginLeft: -6,
+    marginLeft: -7,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.35,
+    shadowRadius: 4,
   },
   timeRow: {
     flexDirection: 'row',
@@ -357,9 +555,9 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   timeText: {
-    color: 'rgba(255,255,255,0.68)',
+    color: 'rgba(255, 255, 255, 0.68)',
     fontSize: 11.5,
-    fontWeight: '500',
+    fontWeight: '600',
     fontVariant: ['tabular-nums'],
   },
   controlsRow: {
@@ -369,61 +567,110 @@ const styles = StyleSheet.create({
     marginBottom: 22,
   },
   controlSideBtn: {
-    width: 36,
+    width: 40,
     height: 40,
+    borderRadius: 20,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  controlPillActive: {
+    backgroundColor: GlassTokens.luminousSoftFill,
+    borderWidth: 1,
+    borderColor: GlassTokens.borderRim,
   },
   controlBtn: {
-    width: 44,
-    height: 44,
+    width: 48,
+    height: 48,
+    borderRadius: 24,
     alignItems: 'center',
     justifyContent: 'center',
   },
+  controlBtnPressed: {
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
+  },
   playCircle: {
-    width: 64,
-    height: 64,
-    borderRadius: 32,
-    backgroundColor: '#FFFFFF',
+    width: 70,
+    height: 70,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  playOrbPressed: {
+    transform: [{ scale: 0.96 }],
   },
   playIconOffset: {
     marginLeft: 3,
   },
   activeDot: {
     position: 'absolute',
-    bottom: 2,
+    bottom: 3,
     width: 4,
     height: 4,
     borderRadius: 2,
-    backgroundColor: SpotifyColors.greenBright,
+    backgroundColor: '#FFFFFF',
   },
   repeatOneTag: {
     position: 'absolute',
-    bottom: 0,
-    color: SpotifyColors.greenBright,
+    bottom: 1,
+    color: '#FFFFFF',
     fontSize: 9,
     fontWeight: '900',
+  },
+  errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginBottom: 14,
+  },
+  errorText: {
+    flex: 1,
+    color: '#FECACA',
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  volumeCard: {
+    height: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 14,
+    marginBottom: 16,
+  },
+  volumeHitArea: {
+    flex: 1,
+    paddingVertical: 8,
+  },
+  volumeTrack: {
+    height: 5,
+    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+    borderRadius: 3,
+    overflow: 'hidden',
+  },
+  volumeFill: {
+    height: '100%',
+    backgroundColor: 'rgba(255, 255, 255, 0.92)',
+    borderRadius: 3,
   },
   utilityRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 24,
+    marginBottom: 22,
   },
   utilityRight: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 18,
+    gap: 10,
   },
-  utilityBtn: {
-    padding: 4,
+  utilityPill: {
+    width: 38,
+    height: 38,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   lyricsCard: {
-    borderRadius: 12,
-    padding: 16,
-    overflow: 'hidden',
+    padding: 18,
   },
   lyricsHeader: {
     flexDirection: 'row',
@@ -440,7 +687,7 @@ const styles = StyleSheet.create({
     width: 28,
     height: 28,
     borderRadius: 14,
-    backgroundColor: 'rgba(0,0,0,0.28)',
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -456,6 +703,6 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
   },
   lyricDim: {
-    color: 'rgba(0,0,0,0.65)',
+    color: 'rgba(255, 255, 255, 0.56)',
   },
 });

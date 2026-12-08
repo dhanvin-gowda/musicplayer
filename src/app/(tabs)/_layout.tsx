@@ -1,20 +1,23 @@
 import { Tabs } from 'expo-router/js-tabs';
 import React from 'react';
 
-import { SpotifyTabBar } from '@/components/spotify/spotify-tab-bar';
-import { SpotifyColors } from '@/constants/spotify-theme';
+import { AppleTabBar } from '@/components/apple-music/apple-tab-bar';
+import { AppleColors } from '@/constants/apple-music-theme';
 
-export default function TabsLayout() {
+export default function TabLayout() {
   return (
     <Tabs
-      tabBar={(props) => <SpotifyTabBar {...props} />}
+      tabBar={(props) => <AppleTabBar {...props} />}
       screenOptions={{
         headerShown: false,
-        sceneStyle: { backgroundColor: SpotifyColors.background },
+        sceneStyle: {
+          backgroundColor: AppleColors.background,
+        },
       }}>
       <Tabs.Screen name="index" options={{ title: 'Home' }} />
+      <Tabs.Screen name="new" options={{ title: 'New' }} />
+      <Tabs.Screen name="library" options={{ title: 'Library' }} />
       <Tabs.Screen name="search" options={{ title: 'Search' }} />
-      <Tabs.Screen name="library" options={{ title: 'Your Library' }} />
       <Tabs.Screen name="playlist/[id]" options={{ href: null }} />
     </Tabs>
   );

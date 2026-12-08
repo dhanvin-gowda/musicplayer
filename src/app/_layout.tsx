@@ -2,39 +2,44 @@ import '@/polyfills/innertube-polyfills';
 
 import { DarkTheme, ThemeProvider, Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
+import { useEffect } from 'react';
 import { StyleSheet } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
-import { NowPlayingModal } from '@/components/spotify/now-playing-modal';
-import { SpotifyColors } from '@/constants/spotify-theme';
-import { PlayerUIProvider } from '@/context/player-ui-context';
+import { NowPlayingModal } from '@/components/apple-music/now-playing-modal';
+import { YouTubePlayerBridge } from '@/components/spotify/youtube-player-bridge';
+import { AppleColors } from '@/constants/apple-music-theme';
+import { usePlayerStore } from '@/store/playerStore';
 
-const SpotifyDarkTheme = {
+const AppleMusicDarkTheme = {
   ...DarkTheme,
   colors: {
     ...DarkTheme.colors,
-    background: SpotifyColors.background,
-    card: SpotifyColors.tabBar,
-    text: SpotifyColors.textPrimary,
-    border: SpotifyColors.borderSubtle,
-    primary: SpotifyColors.green,
+    background: AppleColors.background,
+    card: AppleColors.tabBar,
+    text: AppleColors.textPrimary,
+    border: AppleColors.borderSubtle,
+    primary: AppleColors.accent,
   },
 };
 
 export default function RootLayout() {
+  useEffect(() => {
+    void usePlayerStore.getState().initialize();
+  }, []);
+
   return (
     <GestureHandlerRootView style={styles.root}>
       <SafeAreaProvider>
-        <PlayerUIProvider>
-          <ThemeProvider value={SpotifyDarkTheme}>
-            <StatusBar style="light" />
-            <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: SpotifyColors.background } }}>
-              <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-            </Stack>
-            <NowPlayingModal />
-          </ThemeProvider>
-        </PlayerUIProvider>
+        <ThemeProvider value={AppleMusicDarkTheme}>
+          <StatusBar style="light" />
+          <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: AppleColors.background } }}>
+            <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+          </Stack>
+          <YouTubePlayerBridge />
+          <NowPlayingModal />
+        </ThemeProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
@@ -43,6 +48,6 @@ export default function RootLayout() {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: SpotifyColors.background,
+    backgroundColor: AppleColors.background,
   },
 });
