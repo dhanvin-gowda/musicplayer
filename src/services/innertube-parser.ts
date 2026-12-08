@@ -22,7 +22,9 @@ export interface SearchSuggestionItem {
 
 export interface SearchSuggestionResponse {
   querySuggestions: string[];
+  topResult?: SearchSuggestionItem;
   items: SearchSuggestionItem[];
+  similarItems?: SearchSuggestionItem[];
   source: 'innertube' | 'local';
 }
 
@@ -53,6 +55,22 @@ function formatDurationSec(totalSec?: number): { label: string; sec: number } {
     label: `${mins}:${rem < 10 ? '0' : ''}${rem}`,
     sec: safe,
   };
+}
+
+export function normalizeSearchText(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/\b(feat\.?|ft\.?|featuring)\b/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function tokenizeSearchText(value: string): string[] {
+  return normalizeSearchText(value)
+    .split(' ')
+    .filter((token) => token.length > 0);
 }
 
 export function buildPaletteCover(
@@ -89,6 +107,120 @@ function hasExplicitBadge(badges?: Helpers.ObservedArray<Helpers.YTNode>): boole
       b.label?.toLowerCase().includes('explicit')
     );
   });
+}
+
+export function computeItemSimilarityScore(
+  rawQuery: string,
+  item: SearchSuggestionItem,
+  options?: { isTopCard?: boolean; initialRank?: number }
+): number {
+  const normQuery = normalizeSearchText(rawQuery);
+  const queryTokens = tokenizeSearchText(rawQuery);
+  if (!normQuery || queryTokens.length === 0) return 0;
+
+  const normTitle = normalizeSearchText(item.title);
+  const artistRaw =
+    item.track?.artist ||
+    item.subtitle.replace(/^(Song|Video|Album|Playlist|Artist)\s*•\s*/i, '');
+  const normArtist = normalizeSearchText(artistRaw);
+  const combined = `${normTitle} ${normArtist}`.trim();
+  const titleTokens = new Set(tokenizeSearchText(item.title));
+  const combinedTokens = new Set(tokenizeSearchText(combined));
+
+  let score = 0;
+
+  if (normTitle === normQuery) {
+    score += 140;
+  } else if (normArtist === normQuery) {
+    score += 115;
+  } else if (normTitle.startsWith(normQuery)) {
+    score += 85;
+  } else if (normArtist.startsWith(normQuery)) {
+    score += 68;
+  } else if (normTitle.includes(normQuery)) {
+    score += 62;
+  } else if (combined.includes(normQuery)) {
+    score += 54;
+  }
+
+  let combinedHits = 0;
+  let titleHits = 0;
+  for (const token of queryTokens) {
+    if (combinedTokens.has(token)) combinedHits += 1;
+    if (titleTokens.has(token)) titleHits += 1;
+  }
+
+  const combinedRecall = combinedHits / queryTokens.length;
+  const titleRecall = titleHits / queryTokens.length;
+  const titlePrecision = titleTokens.size > 0 ? titleHits / titleTokens.size : 0;
+
+  score += combinedRecall * 52;
+  score += titleRecall * 28;
+  score += titlePrecision * 18;
+
+  if (item.track?.youtubeVideoId || item.track?.audioUrl) {
+    score += 14;
+  }
+  if (item.kind === 'song') {
+    score += 8;
+  }
+  if (options?.isTopCard) {
+    score += 24;
+  }
+  if (typeof options?.initialRank === 'number') {
+    score += Math.max(0, 12 - options.initialRank * 0.4);
+  }
+
+  return score;
+}
+
+function buildItemDedupeKey(item: SearchSuggestionItem): string {
+  if (item.track?.youtubeVideoId) {
+    return `vid:${item.track.youtubeVideoId}`;
+  }
+  const normTitle = normalizeSearchText(item.title);
+  const artistPart = normalizeSearchText(
+    item.track?.artist ||
+      item.subtitle.replace(/^(Song|Video|Album|Playlist|Artist)\s*•\s*/i, '')
+  );
+  return `${item.kind}:${normTitle}::${artistPart}`;
+}
+
+export function rankSearchItems(
+  rawQuery: string,
+  candidates: Array<{ item: SearchSuggestionItem; isTopCard?: boolean }>
+): SearchSuggestionItem[] {
+  const bestByKey = new Map<
+    string,
+    { item: SearchSuggestionItem; score: number; order: number }
+  >();
+
+  candidates.forEach((entry, idx) => {
+    const { item, isTopCard } = entry;
+    const key = buildItemDedupeKey(item);
+    const score = computeItemSimilarityScore(rawQuery, item, {
+      isTopCard,
+      initialRank: idx,
+    });
+
+    const existing = bestByKey.get(key);
+    if (!existing || score > existing.score) {
+      bestByKey.set(key, {
+        item,
+        score,
+        order: existing ? Math.min(existing.order, idx) : idx,
+      });
+    }
+  });
+
+  return Array.from(bestByKey.values())
+    .sort((a, b) => {
+      if (Math.abs(b.score - a.score) > 0.01) {
+        return b.score - a.score;
+      }
+      return a.order - b.order;
+    })
+    .map((entry) => entry.item);
 }
 
 function mapResponsiveListItem(
@@ -214,12 +346,112 @@ function isMusicCardShelfNode(node: Helpers.YTNode): node is YTNodes.MusicCardSh
   return node.type === 'MusicCardShelf';
 }
 
+function mapPlaylistPanelVideo(
+  node: YTNodes.PlaylistPanelVideo,
+  idx: number
+): SearchSuggestionItem | null {
+  const videoId = node.video_id?.trim();
+  const title = node.title?.toString().trim();
+  if (!videoId || !title) return null;
+
+  const artist =
+    node.artists?.map((a) => a.name).filter(Boolean).join(', ') ||
+    node.author?.trim() ||
+    'Artist';
+  const albumName = node.album?.name?.trim() || 'Radio';
+  const thumbUrl = pickThumbnailUrl(node.thumbnail);
+  const explicit = hasExplicitBadge(node.badges);
+  const duration = formatDurationSec(node.duration?.seconds);
+  const cover = buildPaletteCover(`${title}-${artist}`, 'album', thumbUrl);
+
+  const track: SpotifyTrack = {
+    id: `ytm-sim-${videoId}`,
+    title,
+    artist,
+    album: albumName,
+    durationLabel: node.duration?.text || duration.label,
+    durationSec: duration.sec,
+    youtubeVideoId: videoId,
+    explicit,
+    cover,
+    lyricsPreview: [
+      `${title} — ${artist}`,
+      `Similar Mix: ${albumName}`,
+      'InnerTube related music radio.',
+    ],
+  };
+
+  return {
+    id: `ytm-sim-${videoId}-${idx}`,
+    kind: 'song',
+    title,
+    subtitle: `Similar • ${artist}`,
+    explicit,
+    cover,
+    track,
+  };
+}
+
+export function parseInnerTubeUpNext(
+  panel: YTNodes.PlaylistPanel | null | undefined,
+  existingItems: SearchSuggestionItem[]
+): SearchSuggestionItem[] {
+  if (!panel?.contents) return [];
+
+  const seenVideoIds = new Set<string>();
+  const seenKeys = new Set<string>();
+
+  for (const existing of existingItems) {
+    if (existing.track?.youtubeVideoId) {
+      seenVideoIds.add(existing.track.youtubeVideoId);
+    }
+    seenKeys.add(
+      `${normalizeSearchText(existing.title)}::${normalizeSearchText(
+        existing.track?.artist || existing.subtitle
+      )}`
+    );
+  }
+
+  const similar: SearchSuggestionItem[] = [];
+
+  panel.contents.forEach((node, idx) => {
+    let targetVideo: YTNodes.PlaylistPanelVideo | null = null;
+
+    if (node.type === 'PlaylistPanelVideoWrapper') {
+      const wrapper = node as unknown as YTNodes.PlaylistPanelVideoWrapper;
+      targetVideo = wrapper.primary ?? null;
+    } else if (node.type === 'PlaylistPanelVideo' || 'video_id' in node) {
+      targetVideo = node as unknown as YTNodes.PlaylistPanelVideo;
+    }
+
+    if (!targetVideo) return;
+
+    const mapped = mapPlaylistPanelVideo(targetVideo, idx);
+    const vid = mapped?.track?.youtubeVideoId;
+    if (!mapped || !vid) return;
+
+    const titleArtistKey = `${normalizeSearchText(mapped.title)}::${normalizeSearchText(
+      mapped.track?.artist || ''
+    )}`;
+
+    if (seenVideoIds.has(vid) || seenKeys.has(titleArtistKey)) {
+      return;
+    }
+
+    seenVideoIds.add(vid);
+    seenKeys.add(titleArtistKey);
+    similar.push(mapped);
+  });
+
+  return similar.slice(0, 20);
+}
+
 export function parseInnerTubeSuggestions(
   rawQuery: string,
   sections: Helpers.ObservedArray<YTNodes.SearchSuggestionsSection>
 ): SearchSuggestionResponse {
   const querySuggestions: string[] = [];
-  const items: SearchSuggestionItem[] = [];
+  const rawItems: Array<{ item: SearchSuggestionItem }> = [];
   const seenQueries = new Set<string>();
   const qLower = rawQuery.trim().toLowerCase();
 
@@ -241,31 +473,28 @@ export function parseInnerTubeSuggestions(
       if (isResponsiveListItemNode(node)) {
         const mapped = mapResponsiveListItem(node, idx);
         if (mapped) {
-          items.push(mapped);
+          rawItems.push({ item: mapped });
         }
       }
     });
   });
 
+  const ranked = rankSearchItems(rawQuery, rawItems);
+
   return {
     querySuggestions: querySuggestions.slice(0, 6),
-    items,
+    topResult: ranked[0],
+    items: ranked,
     source: 'innertube',
   };
 }
 
-export function parseInnerTubeMusicSearch(
-  rawQuery: string,
-  search: YTMusic.Search
-): SearchSuggestionResponse {
-  const items: SearchSuggestionItem[] = [];
-  const seenIds = new Set<string>();
-
-  const pushUnique = (item: SearchSuggestionItem | null) => {
-    if (!item || seenIds.has(item.id)) return;
-    seenIds.add(item.id);
-    items.push(item);
-  };
+function extractCandidatesFromSearch(
+  search: YTMusic.Search | null | undefined,
+  boostTopCard: boolean
+): Array<{ item: SearchSuggestionItem; isTopCard?: boolean }> {
+  if (!search) return [];
+  const candidates: Array<{ item: SearchSuggestionItem; isTopCard?: boolean }> = [];
 
   search.contents?.forEach((section, sIdx) => {
     if (isMusicCardShelfNode(section)) {
@@ -294,34 +523,38 @@ export function parseInnerTubeMusicSearch(
           isArtist ? cardTitle.slice(0, 2).toUpperCase() : undefined
         );
 
-        pushUnique({
-          id: `ytm-top-${videoId ?? `${sIdx}-${cardTitle}`}`,
-          kind,
-          title: cardTitle,
-          subtitle: cardSub,
-          explicit,
-          cover,
-          track:
-            kind === 'song'
-              ? {
-                  id: `ytm-${videoId ?? `${sIdx}-${cardTitle}`}`,
-                  title: cardTitle,
-                  artist: cardSub.replace(/^(Song|Video)\s*•\s*/i, ''),
-                  album: 'Top Result',
-                  durationLabel: '3:20',
-                  durationSec: 200,
-                  youtubeVideoId: videoId,
-                  explicit,
-                  cover,
-                  lyricsPreview: [`${cardTitle}`, cardSub],
-                }
-              : undefined,
+        candidates.push({
+          isTopCard: boostTopCard,
+          item: {
+            id: `ytm-top-${videoId ?? `${sIdx}-${cardTitle}`}`,
+            kind,
+            title: cardTitle,
+            subtitle: cardSub,
+            explicit,
+            cover,
+            track:
+              kind === 'song'
+                ? {
+                    id: `ytm-${videoId ?? `${sIdx}-${cardTitle}`}`,
+                    title: cardTitle,
+                    artist: cardSub.replace(/^(Song|Video)\s*•\s*/i, ''),
+                    album: 'Top Result',
+                    durationLabel: '3:20',
+                    durationSec: 200,
+                    youtubeVideoId: videoId,
+                    explicit,
+                    cover,
+                    lyricsPreview: [`${cardTitle}`, cardSub],
+                  }
+                : undefined,
+          },
         });
       }
 
       section.contents?.forEach((inner, idx) => {
         if (isResponsiveListItemNode(inner)) {
-          pushUnique(mapResponsiveListItem(inner, idx));
+          const mapped = mapResponsiveListItem(inner, idx);
+          if (mapped) candidates.push({ item: mapped });
         }
       });
       return;
@@ -330,35 +563,64 @@ export function parseInnerTubeMusicSearch(
     if (isMusicShelfNode(section)) {
       section.contents?.forEach((node, idx) => {
         if (isResponsiveListItemNode(node)) {
-          pushUnique(mapResponsiveListItem(node, idx));
+          const mapped = mapResponsiveListItem(node, idx);
+          if (mapped) candidates.push({ item: mapped });
         }
       });
     }
   });
 
-  // Ensure shelf getters are included if present
-  search.artists?.contents?.slice(0, 2).forEach((node, idx) => {
-    pushUnique(mapResponsiveListItem(node, idx));
+  search.artists?.contents?.slice(0, 3).forEach((node, idx) => {
+    const mapped = mapResponsiveListItem(node, idx);
+    if (mapped) candidates.push({ item: mapped });
   });
-  search.songs?.contents?.slice(0, 8).forEach((node, idx) => {
-    pushUnique(mapResponsiveListItem(node, idx));
+  search.songs?.contents?.slice(0, 15).forEach((node, idx) => {
+    const mapped = mapResponsiveListItem(node, idx);
+    if (mapped) candidates.push({ item: mapped });
   });
   search.albums?.contents?.slice(0, 3).forEach((node, idx) => {
-    pushUnique(mapResponsiveListItem(node, idx));
+    const mapped = mapResponsiveListItem(node, idx);
+    if (mapped) candidates.push({ item: mapped });
   });
 
+  return candidates;
+}
+
+export function parseInnerTubeMusicSearch(
+  rawQuery: string,
+  search: YTMusic.Search,
+  options?: {
+    songSearch?: YTMusic.Search | null;
+    upNext?: YTNodes.PlaylistPanel | null;
+    querySuggestions?: string[];
+  }
+): SearchSuggestionResponse {
+  const candidates = [
+    ...extractCandidatesFromSearch(search, true),
+    ...extractCandidatesFromSearch(options?.songSearch, false),
+  ];
+
+  const rankedItems = rankSearchItems(rawQuery, candidates).slice(0, 20);
+  const topResult = rankedItems[0];
+  const similarItems = parseInnerTubeUpNext(options?.upNext, rankedItems);
+
   const qLower = rawQuery.trim().toLowerCase();
-  const querySuggestions = Array.from(
+  const autoSuggestions = Array.from(
     new Set(
-      items
+      rankedItems
         .map((i) => i.title)
         .filter((t) => t.toLowerCase() !== qLower && t.toLowerCase().includes(qLower))
     )
   ).slice(0, 4);
 
   return {
-    querySuggestions,
-    items,
+    querySuggestions:
+      options?.querySuggestions && options.querySuggestions.length > 0
+        ? options.querySuggestions.slice(0, 6)
+        : autoSuggestions,
+    topResult,
+    items: rankedItems,
+    similarItems,
     source: 'innertube',
   };
 }
@@ -366,33 +628,35 @@ export function parseInnerTubeMusicSearch(
 export function buildLocalSuggestions(rawQuery: string): SearchSuggestionResponse {
   const trimmed = rawQuery.trim().toLowerCase();
   if (!trimmed) {
-    return { querySuggestions: [], items: [], source: 'local' };
+    return { querySuggestions: [], items: [], similarItems: [], source: 'local' };
   }
 
-  const matchingCollections: SearchSuggestionItem[] = Object.values(MOCK_COLLECTIONS)
+  const matchingCollections: Array<{ item: SearchSuggestionItem }> = Object.values(
+    MOCK_COLLECTIONS
+  )
     .filter(
       (c) =>
         c.title.toLowerCase().includes(trimmed) ||
         c.subtitle.toLowerCase().includes(trimmed)
     )
-    .slice(0, 4)
     .map((col) => ({
-      id: `col-${col.id}`,
-      kind: col.kind === 'artist' ? 'artist' : col.kind === 'album' ? 'album' : 'playlist',
-      title: col.title,
-      subtitle: col.subtitle,
-      cover: col.cover,
-      collectionId: col.id,
+      item: {
+        id: `col-${col.id}`,
+        kind: col.kind === 'artist' ? 'artist' : col.kind === 'album' ? 'album' : 'playlist',
+        title: col.title,
+        subtitle: col.subtitle,
+        cover: col.cover,
+        collectionId: col.id,
+      },
     }));
 
-  const matchingTracks: SearchSuggestionItem[] = MOCK_TRACKS.filter(
+  const matchingTracks: Array<{ item: SearchSuggestionItem }> = MOCK_TRACKS.filter(
     (t) =>
       t.title.toLowerCase().includes(trimmed) ||
       t.artist.toLowerCase().includes(trimmed) ||
       t.album.toLowerCase().includes(trimmed)
-  )
-    .slice(0, 8)
-    .map((track) => ({
+  ).map((track) => ({
+    item: {
       id: `local-${track.id}`,
       kind: 'song',
       title: track.title,
@@ -400,13 +664,32 @@ export function buildLocalSuggestions(rawQuery: string): SearchSuggestionRespons
       cover: track.cover,
       explicit: track.explicit,
       track,
+    },
+  }));
+
+  const ranked = rankSearchItems(rawQuery, [...matchingTracks, ...matchingCollections]);
+  const matchedIds = new Set(
+    ranked.map((r) => r.track?.id).filter((id): id is string => Boolean(id))
+  );
+
+  const similarItems: SearchSuggestionItem[] = MOCK_TRACKS.filter(
+    (t) => !matchedIds.has(t.id)
+  )
+    .slice(0, 8)
+    .map((track) => ({
+      id: `local-sim-${track.id}`,
+      kind: 'song',
+      title: track.title,
+      subtitle: `Similar • ${track.artist}`,
+      cover: track.cover,
+      explicit: track.explicit,
+      track,
     }));
 
-  const items = [...matchingCollections, ...matchingTracks];
   const seen = new Set<string>();
   const querySuggestions: string[] = [];
 
-  for (const item of items) {
+  for (const item of ranked) {
     const candidate = item.title.trim();
     const key = candidate.toLowerCase();
     if (key && key !== trimmed && !seen.has(key)) {
@@ -418,7 +701,9 @@ export function buildLocalSuggestions(rawQuery: string): SearchSuggestionRespons
 
   return {
     querySuggestions,
-    items,
+    topResult: ranked[0],
+    items: ranked,
+    similarItems,
     source: 'local',
   };
 }

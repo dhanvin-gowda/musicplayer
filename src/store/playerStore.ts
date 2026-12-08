@@ -13,6 +13,13 @@ import {
   resolveStreamUrl,
   type ResolvedStream,
 } from '@/services/streamService';
+import {
+  deleteStoredUserSong,
+  ensureUserId,
+  fetchSongPlaybackUrl,
+  fetchStoredUserSongs,
+  upsertStoredUserSong,
+} from '@/services/userLibraryService';
 
 export type RepeatMode = 'off' | 'all' | 'one';
 export type PlaybackStatus =
@@ -37,10 +44,19 @@ export interface PlayerState {
   volume: number;
   shuffle: boolean;
   repeatMode: RepeatMode;
+  userId: string | null;
+  savedSongs: SpotifyTrack[];
+  isLoadingLibrary: boolean;
   likedTrackIds: Record<string, boolean>;
   isNowPlayingOpen: boolean;
   error: string | null;
   initialize: () => Promise<void>;
+  refreshSavedSongs: () => Promise<void>;
+  playStoredLibrarySong: (
+    track: SpotifyTrack,
+    nextQueue?: SpotifyTrack[]
+  ) => Promise<void>;
+  toggleSaveTrack: (track: SpotifyTrack) => Promise<void>;
   selectTrack: (
     track: SpotifyTrack,
     sourceTitle?: string,
@@ -64,6 +80,7 @@ export interface PlayerState {
 }
 
 let isInitialized = false;
+let isLibraryInitialized = false;
 let activeAbortController: AbortController | null = null;
 let activeRequestSeq = 0;
 let handledFinish = false;
@@ -323,7 +340,33 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     }
   };
 
+  const loadUserLibrary = async (force = false) => {
+    if (isLibraryInitialized && !force) return;
+    isLibraryInitialized = true;
+    set({ isLoadingLibrary: true });
+
+    try {
+      const uid = get().userId ?? (await ensureUserId());
+      set({ userId: uid });
+
+      const songs = await fetchStoredUserSongs(uid);
+      const nextLiked: Record<string, boolean> = {};
+      for (const song of songs) {
+        nextLiked[song.id] = true;
+      }
+
+      set({
+        savedSongs: songs,
+        likedTrackIds: nextLiked,
+        isLoadingLibrary: false,
+      });
+    } catch {
+      set({ isLoadingLibrary: false });
+    }
+  };
+
   const ensureInitialized = async () => {
+    void loadUserLibrary();
     if (isInitialized) return;
     isInitialized = true;
     await audioService.initialize({
@@ -376,15 +419,103 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     volume: 1,
     shuffle: false,
     repeatMode: 'off',
-    likedTrackIds: {
-      t1: true,
-      t3: true,
-      t7: true,
-    },
+    userId: null,
+    savedSongs: [],
+    isLoadingLibrary: false,
+    likedTrackIds: {},
     isNowPlayingOpen: false,
     error: null,
 
     initialize: ensureInitialized,
+
+    refreshSavedSongs: async () => {
+      await loadUserLibrary(true);
+    },
+
+    playStoredLibrarySong: async (track, nextQueue) => {
+      set({
+        currentTrack: track,
+        currentSourceTitle: 'Library',
+        isResolving: true,
+        isBuffering: true,
+        error: null,
+      });
+
+      const uid = get().userId ?? (await ensureUserId());
+      if (!get().userId) {
+        set({ userId: uid });
+      }
+
+      const fetched = await fetchSongPlaybackUrl(uid, track.id);
+      let trackToPlay = track;
+
+      if (fetched) {
+        const base = fetched.track ?? track;
+        trackToPlay = {
+          ...base,
+          youtubeVideoId: fetched.youtubeVideoId ?? base.youtubeVideoId,
+          audioUrl:
+            !fetched.youtubeVideoId && fetched.musicUrl
+              ? fetched.musicUrl
+              : base.audioUrl,
+        };
+      }
+
+      const queueToUse =
+        nextQueue && nextQueue.length > 0
+          ? nextQueue
+          : get().savedSongs.length > 0
+            ? get().savedSongs
+            : [trackToPlay];
+
+      await get().selectTrack(trackToPlay, 'Library', queueToUse);
+    },
+
+    toggleSaveTrack: async (track) => {
+      const uid = get().userId ?? (await ensureUserId());
+      if (!get().userId) {
+        set({ userId: uid });
+      }
+
+      const alreadySaved = Boolean(get().likedTrackIds[track.id]);
+      const prevSongs = get().savedSongs;
+      const prevLiked = get().likedTrackIds;
+
+      if (alreadySaved) {
+        set({
+          savedSongs: prevSongs.filter((item) => item.id !== track.id),
+          likedTrackIds: { ...prevLiked, [track.id]: false },
+        });
+        await deleteStoredUserSong(uid, track.id);
+        return;
+      }
+
+      set({
+        savedSongs: [track, ...prevSongs.filter((item) => item.id !== track.id)],
+        likedTrackIds: { ...prevLiked, [track.id]: true },
+      });
+
+      try {
+        const storedTrack = await upsertStoredUserSong(uid, track);
+        set((state) => ({
+          savedSongs: [
+            storedTrack,
+            ...state.savedSongs.filter((item) => item.id !== storedTrack.id),
+          ],
+          likedTrackIds: { ...state.likedTrackIds, [storedTrack.id]: true },
+        }));
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Unable to save song metadata & URL to Supabase.';
+        set({
+          savedSongs: prevSongs,
+          likedTrackIds: prevLiked,
+          error: msg,
+        });
+      }
+    },
 
     selectTrack: async (track, sourceTitle, nextQueue) => {
       if (activeAbortController) {
@@ -609,13 +740,26 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         return { repeatMode: nextMode };
       }),
 
-    toggleLike: (trackId) =>
-      set((state) => ({
+    toggleLike: (trackId) => {
+      const state = get();
+      const target =
+        (state.currentTrack.id === trackId ? state.currentTrack : undefined) ??
+        state.savedSongs.find((t) => t.id === trackId) ??
+        state.queue.find((t) => t.id === trackId) ??
+        MOCK_TRACKS.find((t) => t.id === trackId);
+
+      if (target) {
+        void state.toggleSaveTrack(target);
+        return;
+      }
+
+      set((prev) => ({
         likedTrackIds: {
-          ...state.likedTrackIds,
-          [trackId]: !state.likedTrackIds[trackId],
+          ...prev.likedTrackIds,
+          [trackId]: !prev.likedTrackIds[trackId],
         },
-      })),
+      }));
+    },
 
     openNowPlaying: () => set({ isNowPlayingOpen: true }),
     closeNowPlaying: () => set({ isNowPlayingOpen: false }),

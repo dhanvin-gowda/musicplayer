@@ -18,6 +18,9 @@ export function useAudioPlayer() {
   const volume = usePlayerStore((s) => s.volume);
   const shuffle = usePlayerStore((s) => s.shuffle);
   const repeatMode = usePlayerStore((s) => s.repeatMode);
+  const userId = usePlayerStore((s) => s.userId);
+  const savedSongs = usePlayerStore((s) => s.savedSongs);
+  const isLoadingLibrary = usePlayerStore((s) => s.isLoadingLibrary);
   const likedTrackIds = usePlayerStore((s) => s.likedTrackIds);
   const isNowPlayingOpen = usePlayerStore((s) => s.isNowPlayingOpen);
   const error = usePlayerStore((s) => s.error);
@@ -35,6 +38,9 @@ export function useAudioPlayer() {
   const toggleShuffle = usePlayerStore((s) => s.toggleShuffle);
   const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
   const toggleLike = usePlayerStore((s) => s.toggleLike);
+  const toggleSaveTrack = usePlayerStore((s) => s.toggleSaveTrack);
+  const playStoredLibrarySong = usePlayerStore((s) => s.playStoredLibrarySong);
+  const refreshSavedSongs = usePlayerStore((s) => s.refreshSavedSongs);
   const openNowPlaying = usePlayerStore((s) => s.openNowPlaying);
   const closeNowPlaying = usePlayerStore((s) => s.closeNowPlaying);
   const clearError = usePlayerStore((s) => s.clearError);
@@ -63,10 +69,15 @@ export function useAudioPlayer() {
     volume,
     shuffle,
     repeatMode,
+    userId,
+    savedSongs,
+    isLoadingLibrary,
     likedTrackIds,
     isNowPlayingOpen,
     error,
     selectTrack,
+    playStoredLibrarySong,
+    refreshSavedSongs,
     play,
     pause,
     resume,
@@ -79,6 +90,7 @@ export function useAudioPlayer() {
     toggleShuffle,
     cycleRepeat,
     toggleLike,
+    toggleSaveTrack,
     isTrackLiked,
     openNowPlaying,
     closeNowPlaying,

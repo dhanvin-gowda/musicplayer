@@ -88,8 +88,15 @@ export function AppleTabBar({
               });
 
               if (!isFocused && !event.defaultPrevented) {
-                navigateToTab(route.name);
+                navigateToTab(route.key);
               }
+            };
+
+            const onLongPress = () => {
+              emitter.emit({
+                type: 'tabLongPress',
+                target: route.key,
+              });
             };
 
             return (
@@ -98,6 +105,7 @@ export function AppleTabBar({
                 accessibilityRole="button"
                 accessibilityState={isFocused ? { selected: true } : {}}
                 onPress={onPress}
+                onLongPress={onLongPress}
                 style={({ pressed }) => [
                   styles.tabItem,
                   isFocused && styles.tabItemActive,

@@ -4,6 +4,7 @@ import {
   buildLocalSuggestions,
   parseInnerTubeMusicSearch,
   parseInnerTubeSuggestions,
+  type SearchSuggestionResponse,
 } from '@/services/innertube-parser';
 import { isBotBlockedError } from '@/services/poTokenShared';
 import { getServerPoTokenProvider } from '@/services/serverPoToken';
@@ -55,6 +56,66 @@ async function applyServerSessionPo(
   return true;
 }
 
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+  } catch {
+    return null;
+  }
+}
+
+async function runEnrichedServerSearch(
+  yt: Innertube,
+  query: string,
+  mode: 'suggest' | 'search'
+): Promise<SearchSuggestionResponse> {
+  if (mode === 'suggest') {
+    const sections = await yt.music.getSearchSuggestions(query);
+    return parseInnerTubeSuggestions(query, sections);
+  }
+
+  const [allRes, songRes, suggestRes] = await Promise.all([
+    yt.music.search(query),
+    yt.music.search(query, { type: 'song' }).catch(() => null),
+    yt.music.getSearchSuggestions(query).catch(() => null),
+  ]);
+
+  const querySuggestions = suggestRes
+    ? parseInnerTubeSuggestions(query, suggestRes).querySuggestions
+    : undefined;
+
+  const initialParsed = parseInnerTubeMusicSearch(query, allRes, {
+    songSearch: songRes,
+    querySuggestions,
+  });
+
+  const topSongVideoId = initialParsed.items.find(
+    (item) => item.kind === 'song' && item.track?.youtubeVideoId
+  )?.track?.youtubeVideoId;
+
+  if (!topSongVideoId) {
+    return initialParsed;
+  }
+
+  const upNextPanel = await withTimeout(
+    yt.music.getUpNext(topSongVideoId, true),
+    3500
+  );
+
+  if (!upNextPanel) {
+    return initialParsed;
+  }
+
+  return parseInnerTubeMusicSearch(query, allRes, {
+    songSearch: songRes,
+    upNext: upNextPanel,
+    querySuggestions,
+  });
+}
+
 export async function GET(request: Request): Promise<Response> {
   const url = new URL(request.url);
   const query = url.searchParams.get('q')?.trim() ?? '';
@@ -64,6 +125,7 @@ export async function GET(request: Request): Promise<Response> {
     return Response.json({
       querySuggestions: [],
       items: [],
+      similarItems: [],
       source: 'local',
     });
   }
@@ -71,21 +133,12 @@ export async function GET(request: Request): Promise<Response> {
   try {
     const yt = await getServerInnertube();
 
-    const runQuery = async () => {
-      if (mode === 'search') {
-        const searchRes = await yt.music.search(query);
-        return parseInnerTubeMusicSearch(query, searchRes);
-      }
-      const sections = await yt.music.getSearchSuggestions(query);
-      return parseInnerTubeSuggestions(query, sections);
-    };
-
     try {
-      const parsed = await runQuery();
+      const parsed = await runEnrichedServerSearch(yt, query, mode);
       if (parsed.querySuggestions.length === 0 && parsed.items.length === 0) {
         const applied = await applyServerSessionPo(yt, false);
         if (applied) {
-          const retried = await runQuery();
+          const retried = await runEnrichedServerSearch(yt, query, mode);
           if (retried.querySuggestions.length > 0 || retried.items.length > 0) {
             return Response.json(retried);
           }
@@ -96,7 +149,7 @@ export async function GET(request: Request): Promise<Response> {
       if (isBotBlockedError(err)) {
         const applied = await applyServerSessionPo(yt, true);
         if (applied) {
-          const retried = await runQuery();
+          const retried = await runEnrichedServerSearch(yt, query, mode);
           return Response.json(retried);
         }
       }

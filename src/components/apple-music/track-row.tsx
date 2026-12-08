@@ -10,10 +10,12 @@ interface TrackRowProps {
   track: SpotifyTrack;
   isActive?: boolean;
   isPlaying?: boolean;
+  isSaved?: boolean;
   showArtwork?: boolean;
   trackNumber?: number;
   showDivider?: boolean;
   onPress: () => void;
+  onSavePress?: () => void;
   onMorePress?: () => void;
 }
 
@@ -25,10 +27,12 @@ export function TrackRow({
   track,
   isActive = false,
   isPlaying = false,
+  isSaved = false,
   showArtwork = true,
   trackNumber,
   showDivider = true,
   onPress,
+  onSavePress,
   onMorePress,
 }: TrackRowProps) {
   return (
@@ -83,6 +87,22 @@ export function TrackRow({
               {track.artist}
             </Text>
           </View>
+
+          {onSavePress ? (
+            <Pressable
+              hitSlop={10}
+              onPress={(e) => {
+                e.stopPropagation();
+                onSavePress();
+              }}
+              style={styles.moreBtn}>
+              <Ionicons
+                name={isSaved ? 'star' : 'star-outline'}
+                size={18}
+                color={isSaved ? AppleColors.accentBright : AppleColors.textSecondary}
+              />
+            </Pressable>
+          ) : null}
 
           <Pressable
             hitSlop={10}

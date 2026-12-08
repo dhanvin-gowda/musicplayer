@@ -32,6 +32,10 @@ export default function AppleMusicPlaylistDetailScreen() {
     currentTrack,
     isPlaying,
     shuffle,
+    savedSongs,
+    isTrackLiked,
+    toggleSaveTrack,
+    playStoredLibrarySong,
     selectTrack,
     togglePlay,
     toggleShuffle,
@@ -46,10 +50,13 @@ export default function AppleMusicPlaylistDetailScreen() {
     return MOCK_COLLECTIONS['daily-mix-1'];
   }, [id]);
 
-  const tracks = useMemo(
-    () => collection.trackIds.map((trackId) => getTrackById(trackId)),
-    [collection]
-  );
+  const isLikedPlaylist = collection.id === 'liked';
+  const tracks = useMemo(() => {
+    if (isLikedPlaylist) {
+      return savedSongs;
+    }
+    return collection.trackIds.map((trackId) => getTrackById(trackId));
+  }, [collection, isLikedPlaylist, savedSongs]);
 
   const isCollectionActive = tracks.some((t) => t.id === currentTrack.id);
   const isAlbum = collection.kind === 'album';
@@ -197,7 +204,15 @@ export default function AppleMusicPlaylistDetailScreen() {
               showArtwork={!isAlbum}
               isActive={track.id === currentTrack.id}
               isPlaying={isPlaying && track.id === currentTrack.id}
-              onPress={() => selectTrack(track, collection.title, tracks)}
+              isSaved={isTrackLiked(track.id)}
+              onSavePress={() => void toggleSaveTrack(track)}
+              onPress={() => {
+                if (isLikedPlaylist) {
+                  void playStoredLibrarySong(track, tracks);
+                } else {
+                  selectTrack(track, collection.title, tracks);
+                }
+              }}
             />
           ))}
         </View>
