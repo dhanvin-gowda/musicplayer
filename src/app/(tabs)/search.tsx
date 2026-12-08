@@ -14,23 +14,26 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { Artwork } from '@/components/spotify/artwork';
+import { Artwork } from '@/components/apple-music/artwork';
 import {
+  AppleColors,
   BOTTOM_OVERLAY_HEIGHT,
-  SpotifyColors,
-} from '@/constants/spotify-theme';
-import { usePlayerUI } from '@/context/player-ui-context';
+} from '@/constants/apple-music-theme';
 import {
   BROWSE_CATEGORIES,
   MOCK_COLLECTIONS,
   MOCK_TRACKS,
 } from '@/data/mock-spotify';
+import { useAudioPlayer } from '@/hooks/useAudioPlayer';
 import {
   searchSuggestions,
   type SearchMode,
   type SearchSuggestionItem,
   type SearchSuggestionResponse,
 } from '@/services/search-service';
+import { searchPlayableJamendoTracks } from '@/services/streamService';
+
+type SearchProviderTab = 'innertube' | 'jamendo';
 
 const INITIAL_RECENTS: SearchSuggestionItem[] = [
   {
@@ -52,15 +55,17 @@ const INITIAL_RECENTS: SearchSuggestionItem[] = [
   },
 ];
 
-export default function SearchScreen() {
+export default function AppleMusicSearchScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
-  const { currentTrack, selectTrack } = usePlayerUI();
+  const { currentTrack, selectTrack } = useAudioPlayer();
 
   const [isSearchActive, setIsSearchActive] = useState(false);
   const [query, setQuery] = useState('');
   const [searchMode, setSearchMode] = useState<SearchMode>('suggest');
+  const [searchProvider, setSearchProvider] =
+    useState<SearchProviderTab>('innertube');
   const [isLoading, setIsLoading] = useState(false);
   const [results, setResults] = useState<SearchSuggestionResponse>({
     querySuggestions: [],
@@ -84,6 +89,37 @@ export default function SearchScreen() {
 
     const delay = searchMode === 'search' ? 0 : 350;
     const timer = setTimeout(async () => {
+      if (searchProvider === 'jamendo') {
+        try {
+          const tracks = await searchPlayableJamendoTracks(
+            trimmed,
+            controller.signal
+          );
+          if (!controller.signal.aborted) {
+            const items: SearchSuggestionItem[] = tracks.map((track) => ({
+              id: track.id,
+              kind: 'song',
+              title: track.title,
+              subtitle: `Full Song • ${track.artist}`,
+              cover: track.cover,
+              track,
+            }));
+            setResults({
+              querySuggestions: [],
+              items,
+              source: 'innertube',
+            });
+            setIsLoading(false);
+          }
+        } catch {
+          if (!controller.signal.aborted) {
+            setResults({ querySuggestions: [], items: [], source: 'local' });
+            setIsLoading(false);
+          }
+        }
+        return;
+      }
+
       const response = await searchSuggestions(trimmed, controller.signal, searchMode);
       if (!controller.signal.aborted) {
         setResults(response);
@@ -95,7 +131,7 @@ export default function SearchScreen() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [trimmed, searchMode]);
+  }, [trimmed, searchMode, searchProvider]);
 
   const handleQueryChange = (text: string) => {
     setSearchMode('suggest');
@@ -194,28 +230,28 @@ export default function SearchScreen() {
           cover={item.cover}
           size={48}
           rounded={isArtist}
-          borderRadius={isArtist ? 24 : 4}
+          borderRadius={isArtist ? 24 : 6}
         />
 
         <View style={styles.suggestionMeta}>
-          <Text
-            numberOfLines={1}
-            style={[
-              styles.suggestionTitle,
-              isActiveTrack && styles.suggestionTitleActive,
-            ]}>
-            {item.title}
-          </Text>
-          <View style={styles.suggestionSubRow}>
+          <View style={styles.suggestionTitleRow}>
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.suggestionTitle,
+                isActiveTrack && styles.suggestionTitleActive,
+              ]}>
+              {item.title}
+            </Text>
             {item.explicit ? (
               <View style={styles.explicitBadge}>
                 <Text style={styles.explicitText}>E</Text>
               </View>
             ) : null}
-            <Text numberOfLines={1} style={styles.suggestionSub}>
-              {item.subtitle}
-            </Text>
           </View>
+          <Text numberOfLines={1} style={styles.suggestionSub}>
+            {item.subtitle}
+          </Text>
         </View>
 
         {options?.isRecent ? (
@@ -226,245 +262,229 @@ export default function SearchScreen() {
               removeRecent(item.id);
             }}
             style={styles.trailingBtn}>
-            <Ionicons name="close" size={20} color={SpotifyColors.textSecondary} />
-          </Pressable>
-        ) : item.kind === 'song' ? (
-          <Pressable
-            hitSlop={10}
-            onPress={(e) => {
-              e.stopPropagation();
-              handleSelectItem(item);
-            }}
-            style={styles.trailingBtn}>
-            <Ionicons
-              name="ellipsis-vertical"
-              size={18}
-              color={SpotifyColors.textSecondary}
-            />
+            <Ionicons name="close" size={18} color={AppleColors.textSecondary} />
           </Pressable>
         ) : (
-          <View style={styles.trailingBtn}>
-            <Ionicons
-              name="chevron-forward"
-              size={18}
-              color={SpotifyColors.textSecondary}
-            />
-          </View>
+          <Ionicons
+            name="ellipsis-horizontal"
+            size={18}
+            color={AppleColors.textSecondary}
+          />
         )}
       </Pressable>
     );
   };
 
-  return (
-    <View style={styles.root}>
-      {isSearchActive ? (
-        <View style={styles.root}>
-          {/* Active Spotify Search Header */}
-          <View
-            style={[
-              styles.activeSearchHeader,
-              { paddingTop: Math.max(insets.top, 12) + 4 },
-            ]}>
-            <View style={styles.activeSearchBar}>
-              <Pressable hitSlop={10} onPress={exitSearchMode} style={styles.backBtn}>
-                <Ionicons name="arrow-back" size={22} color="#FFFFFF" />
-              </Pressable>
-
+  if (isSearchActive) {
+    return (
+      <View style={styles.root}>
+        <View
+          style={[
+            styles.activeHeader,
+            { paddingTop: Math.max(insets.top, 14) + 6 },
+          ]}>
+          <View style={styles.searchBarRow}>
+            <View style={styles.searchInputPill}>
+              <Ionicons name="search" size={18} color={AppleColors.textSecondary} />
               <TextInput
                 ref={inputRef}
-                autoFocus
                 value={query}
                 onChangeText={handleQueryChange}
                 onSubmitEditing={() => triggerFullSearch()}
-                placeholder="What do you want to listen to?"
-                placeholderTextColor={SpotifyColors.textSecondary}
-                style={styles.activeSearchInput}
-                returnKeyType="search"
+                placeholder="Artists, Songs, Lyrics, and More"
+                placeholderTextColor={AppleColors.textMuted}
+                selectionColor={AppleColors.accentBright}
                 autoCorrect={false}
-                autoCapitalize="none"
+                returnKeyType="search"
+                style={styles.searchInput}
               />
-
               {isLoading ? (
-                <ActivityIndicator
-                  size="small"
-                  color={SpotifyColors.greenBright}
-                  style={styles.loader}
-                />
+                <ActivityIndicator size="small" color={AppleColors.accentBright} />
+              ) : query.length > 0 ? (
+                <Pressable hitSlop={8} onPress={() => handleQueryChange('')}>
+                  <Ionicons name="close-circle" size={18} color={AppleColors.textSecondary} />
+                </Pressable>
               ) : null}
-
-              {query.length > 0 ? (
-                <Pressable hitSlop={10} onPress={() => handleQueryChange('')} style={styles.clearBtn}>
-                  <Ionicons name="close" size={20} color="#FFFFFF" />
-                </Pressable>
-              ) : (
-                <Pressable hitSlop={10} style={styles.clearBtn}>
-                  <Ionicons name="camera-outline" size={20} color={SpotifyColors.textSecondary} />
-                </Pressable>
-              )}
             </View>
-          </View>
 
-          <ScrollView
-            keyboardShouldPersistTaps="handled"
-            showsVerticalScrollIndicator={false}
-            contentContainerStyle={{
-              paddingBottom: BOTTOM_OVERLAY_HEIGHT + insets.bottom + 16,
-            }}>
-            {trimmed.length === 0 ? (
-              <View style={styles.recentWrap}>
-                <Text style={styles.sectionHeading}>Recent searches</Text>
-
-                {recentSearches.length > 0 ? (
-                  <>
-                    {recentSearches.map((item) =>
-                      renderSuggestionRow(item, { isRecent: true })
-                    )}
-                    <View style={styles.clearRecentsWrap}>
-                      <Pressable
-                        onPress={() => setRecentSearches([])}
-                        style={({ pressed }) => [
-                          styles.clearRecentsBtn,
-                          pressed && styles.pressedFade,
-                        ]}>
-                        <Text style={styles.clearRecentsText}>Clear recent searches</Text>
-                      </Pressable>
-                    </View>
-                  </>
-                ) : (
-                  <View style={styles.emptyState}>
-                    <Text style={styles.emptyTitle}>Play what you love</Text>
-                    <Text style={styles.emptySubtitle}>
-                      Search for artists, songs, albums, and playlists.
-                    </Text>
-                  </View>
-                )}
-              </View>
-            ) : (
-              <View style={styles.suggestionsWrap}>
-                {/* Query Autocomplete Suggestions */}
-                {results.querySuggestions.length > 0 ? (
-                  <View style={styles.querySuggestionList}>
-                    {results.querySuggestions.map((suggestion) => (
-                      <Pressable
-                        key={suggestion}
-                        onPress={() => triggerFullSearch(suggestion)}
-                        style={({ pressed }) => [
-                          styles.querySuggestionRow,
-                          pressed && styles.rowPressed,
-                        ]}>
-                        <Ionicons
-                          name="search"
-                          size={18}
-                          color={SpotifyColors.textSecondary}
-                        />
-                        <Text numberOfLines={1} style={styles.querySuggestionText}>
-                          {suggestion}
-                        </Text>
-                        <Pressable
-                          hitSlop={10}
-                          onPress={(e) => {
-                            e.stopPropagation();
-                            handleQueryChange(suggestion);
-                          }}>
-                          <Feather
-                            name="arrow-up-left"
-                            size={18}
-                            color={SpotifyColors.textSecondary}
-                          />
-                        </Pressable>
-                      </Pressable>
-                    ))}
-                  </View>
-                ) : null}
-
-                {/* Mixed Spotify-style Entity Suggestions */}
-                {results.items.length > 0 ? (
-                  <View style={styles.entityList}>
-                    {results.items.map((item) => renderSuggestionRow(item))}
-                  </View>
-                ) : !isLoading ? (
-                  <View style={styles.emptyState}>
-                    <Text style={styles.emptyTitle}>Couldn’t find “{trimmed}”</Text>
-                    <Text style={styles.emptySubtitle}>
-                      Try searching again using a different spelling or keyword.
-                    </Text>
-                  </View>
-                ) : null}
-              </View>
-            )}
-          </ScrollView>
-        </View>
-      ) : (
-        <ScrollView
-          showsVerticalScrollIndicator={false}
-          stickyHeaderIndices={[1]}
-          contentContainerStyle={{
-            paddingBottom: BOTTOM_OVERLAY_HEIGHT + insets.bottom + 16,
-          }}>
-          {/* Top Header */}
-          <View
-            style={[
-              styles.header,
-              { paddingTop: Math.max(insets.top, 14) + 8 },
-            ]}>
-            <View style={styles.headerLeft}>
-              <View style={styles.avatar}>
-                <Text style={styles.avatarText}>A</Text>
-              </View>
-              <Text style={styles.headerTitle}>Search</Text>
-            </View>
-            <Pressable hitSlop={10}>
-              <Ionicons name="camera-outline" size={24} color="#FFFFFF" />
+            <Pressable hitSlop={10} onPress={exitSearchMode} style={styles.cancelBtn}>
+              <Text style={styles.cancelText}>Cancel</Text>
             </Pressable>
           </View>
 
-          {/* Sticky Search Launcher Bar */}
-          <View style={styles.searchBarWrap}>
+          {/* Apple Music Segmented Source Toggle */}
+          <View style={styles.segmentedWrap}>
             <Pressable
-              onPress={() => enterSearchMode()}
-              style={styles.searchBar}>
-              <Ionicons name="search" size={22} color="#121212" />
-              <Text style={styles.searchPlaceholder}>
-                What do you want to listen to?
+              onPress={() => setSearchProvider('innertube')}
+              style={[
+                styles.segmentPill,
+                searchProvider === 'innertube' && styles.segmentPillActive,
+              ]}>
+              <Text
+                style={[
+                  styles.segmentText,
+                  searchProvider === 'innertube' && styles.segmentTextActive,
+                ]}>
+                Apple / InnerTube
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => setSearchProvider('jamendo')}
+              style={[
+                styles.segmentPill,
+                searchProvider === 'jamendo' && styles.segmentPillActive,
+              ]}>
+              <Text
+                style={[
+                  styles.segmentText,
+                  searchProvider === 'jamendo' && styles.segmentTextActive,
+                ]}>
+                Playable (Jamendo)
               </Text>
             </Pressable>
           </View>
+        </View>
 
-          <View style={styles.browseWrap}>
-            <Text style={styles.sectionTitle}>Start browsing</Text>
+        <ScrollView
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={{
+            paddingBottom: BOTTOM_OVERLAY_HEIGHT + insets.bottom + 18,
+          }}>
+          {trimmed.length === 0 ? (
+            <View style={styles.recentWrap}>
+              <View style={styles.recentHeaderRow}>
+                <Text style={styles.sectionHeading}>Recently Searched</Text>
+                {recentSearches.length > 0 ? (
+                  <Pressable onPress={() => setRecentSearches([])}>
+                    <Text style={styles.clearText}>Clear</Text>
+                  </Pressable>
+                ) : null}
+              </View>
 
-            <View style={styles.categoryGrid}>
-              {BROWSE_CATEGORIES.map((cat) => (
-                <Pressable
-                  key={cat.id}
-                  onPress={() => enterSearchMode(cat.title)}
-                  style={({ pressed }) => [
-                    styles.categoryCard,
-                    { backgroundColor: cat.color },
-                    pressed && styles.cardPressed,
-                  ]}>
-                  <Text style={styles.categoryTitle}>{cat.title}</Text>
-
-                  {/* Tilted Spotify-style corner thumbnail */}
-                  <View style={styles.tiltedThumb}>
-                    <LinearGradient
-                      colors={cat.tileColors}
-                      start={{ x: 0, y: 0 }}
-                      end={{ x: 1, y: 1 }}
-                      style={styles.tiltedInner}>
-                      <Ionicons
-                        name={cat.iconName ?? 'musical-notes'}
-                        size={26}
-                        color="rgba(255,255,255,0.9)"
-                      />
-                    </LinearGradient>
-                  </View>
-                </Pressable>
-              ))}
+              {recentSearches.length > 0 ? (
+                recentSearches.map((item) => renderSuggestionRow(item, { isRecent: true }))
+              ) : (
+                <View style={styles.emptyState}>
+                  <Ionicons name="search" size={36} color={AppleColors.textMuted} />
+                  <Text style={styles.emptyTitle}>Search Apple Music</Text>
+                  <Text style={styles.emptySubtitle}>
+                    Find your favorite artists, songs, and playlists.
+                  </Text>
+                </View>
+              )}
             </View>
-          </View>
+          ) : (
+            <View style={styles.resultsWrap}>
+              {results.querySuggestions.length > 0 ? (
+                <View style={styles.querySuggestionList}>
+                  {results.querySuggestions.map((suggestion) => (
+                    <Pressable
+                      key={suggestion}
+                      onPress={() => triggerFullSearch(suggestion)}
+                      style={({ pressed }) => [
+                        styles.querySuggestionRow,
+                        pressed && styles.rowPressed,
+                      ]}>
+                      <Ionicons
+                        name="search"
+                        size={17}
+                        color={AppleColors.accentBright}
+                      />
+                      <Text numberOfLines={1} style={styles.querySuggestionText}>
+                        {suggestion}
+                      </Text>
+                      <Pressable
+                        hitSlop={10}
+                        onPress={(e) => {
+                          e.stopPropagation();
+                          handleQueryChange(suggestion);
+                        }}>
+                        <Feather
+                          name="arrow-up-left"
+                          size={17}
+                          color={AppleColors.textSecondary}
+                        />
+                      </Pressable>
+                    </Pressable>
+                  ))}
+                </View>
+              ) : null}
+
+              {results.items.length > 0 ? (
+                <View style={styles.entityList}>
+                  {results.items.map((item) => renderSuggestionRow(item))}
+                </View>
+              ) : !isLoading ? (
+                <View style={styles.emptyState}>
+                  <Text style={styles.emptyTitle}>No Results</Text>
+                  <Text style={styles.emptySubtitle}>
+                    Try another search term or switch to Playable (Jamendo).
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          )}
         </ScrollView>
-      )}
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.root}>
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{
+          paddingTop: Math.max(insets.top, 14) + 8,
+          paddingBottom: BOTTOM_OVERLAY_HEIGHT + insets.bottom + 20,
+        }}>
+        <View style={styles.headerBlock}>
+          <Text style={styles.largeTitle}>Search</Text>
+
+          <Pressable
+            onPress={() => enterSearchMode()}
+            style={({ pressed }) => [
+              styles.searchTriggerPill,
+              pressed && styles.pressedFade,
+            ]}>
+            <Ionicons name="search" size={18} color={AppleColors.textSecondary} />
+            <Text style={styles.searchTriggerText}>
+              Artists, Songs, Lyrics, and More
+            </Text>
+          </Pressable>
+        </View>
+
+        <Text style={styles.browseHeading}>Browse Categories</Text>
+
+        <View style={styles.categoryGrid}>
+          {BROWSE_CATEGORIES.map((category) => (
+            <Pressable
+              key={category.id}
+              onPress={() => enterSearchMode(category.title)}
+              style={({ pressed }) => [
+                styles.categoryCard,
+                pressed && styles.cardPressed,
+              ]}>
+              <LinearGradient
+                colors={category.tileColors}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 1 }}
+                style={StyleSheet.absoluteFill}
+              />
+              <Ionicons
+                name={category.iconName ?? 'musical-notes'}
+                size={34}
+                color="rgba(255,255,255,0.28)"
+                style={styles.categoryBgIcon}
+              />
+              <Text numberOfLines={2} style={styles.categoryTitle}>
+                {category.title}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      </ScrollView>
     </View>
   );
 }
@@ -472,264 +492,246 @@ export default function SearchScreen() {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: SpotifyColors.background,
+    backgroundColor: AppleColors.background,
   },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingBottom: 14,
-  },
-  headerLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
+  headerBlock: {
+    paddingHorizontal: 18,
     gap: 12,
+    marginBottom: 20,
   },
-  avatar: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: '#F59E0B',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  avatarText: {
-    color: '#000000',
-    fontSize: 15,
+  largeTitle: {
+    color: AppleColors.textPrimary,
+    fontSize: 34,
     fontWeight: '800',
+    letterSpacing: -0.8,
   },
-  headerTitle: {
-    color: SpotifyColors.textPrimary,
-    fontSize: 24,
-    fontWeight: '800',
-    letterSpacing: -0.4,
-  },
-  searchBarWrap: {
-    backgroundColor: SpotifyColors.background,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-  },
-  searchBar: {
-    height: 46,
-    borderRadius: 4,
-    backgroundColor: '#FFFFFF',
+  searchTriggerPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 12,
-    gap: 10,
-  },
-  searchPlaceholder: {
-    flex: 1,
-    color: '#535353',
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  activeSearchHeader: {
-    backgroundColor: '#1F1F1F',
-    paddingHorizontal: 12,
-    paddingBottom: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(255,255,255,0.06)',
-  },
-  activeSearchBar: {
+    gap: 8,
     height: 42,
-    borderRadius: 6,
-    backgroundColor: '#2A2A2A',
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 8,
-    gap: 6,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    backgroundColor: AppleColors.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: AppleColors.borderSubtle,
   },
-  backBtn: {
-    padding: 4,
-  },
-  activeSearchInput: {
-    flex: 1,
-    color: '#FFFFFF',
+  searchTriggerText: {
+    color: AppleColors.textMuted,
     fontSize: 15,
-    fontWeight: '500',
-    paddingVertical: 0,
   },
-  loader: {
-    marginRight: 4,
+  pressedFade: {
+    opacity: 0.8,
   },
-  clearBtn: {
-    padding: 4,
-  },
-  browseWrap: {
-    paddingTop: 12,
-    paddingHorizontal: 16,
-  },
-  sectionTitle: {
-    color: SpotifyColors.textPrimary,
-    fontSize: 16,
-    fontWeight: '800',
-    marginBottom: 14,
+  browseHeading: {
+    color: AppleColors.textPrimary,
+    fontSize: 20,
+    fontWeight: '700',
+    letterSpacing: -0.3,
+    paddingHorizontal: 18,
+    marginBottom: 12,
   },
   categoryGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 12,
+    paddingHorizontal: 18,
+    justifyContent: 'space-between',
+    rowGap: 12,
   },
   categoryCard: {
-    width: '48.1%',
-    height: 98,
-    borderRadius: 6,
-    padding: 12,
+    width: '48.2%',
+    height: 102,
+    borderRadius: 12,
     overflow: 'hidden',
-    position: 'relative',
+    justifyContent: 'flex-end',
+    padding: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.12)',
   },
   cardPressed: {
-    opacity: 0.85,
+    opacity: 0.8,
+    transform: [{ scale: 0.985 }],
+  },
+  categoryBgIcon: {
+    position: 'absolute',
+    top: 10,
+    right: 12,
   },
   categoryTitle: {
     color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '800',
+    fontSize: 15.5,
+    fontWeight: '700',
     letterSpacing: -0.2,
-    maxWidth: '72%',
   },
-  tiltedThumb: {
-    position: 'absolute',
-    right: -10,
-    bottom: -6,
-    width: 64,
-    height: 64,
-    borderRadius: 4,
-    overflow: 'hidden',
-    transform: [{ rotate: '25deg' }],
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.35,
-    shadowRadius: 4,
-    elevation: 5,
+  activeHeader: {
+    paddingHorizontal: 16,
+    paddingBottom: 10,
+    gap: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: AppleColors.separator,
   },
-  tiltedInner: {
-    flex: 1,
+  searchBarRow: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    gap: 10,
+  },
+  searchInputPill: {
+    flex: 1,
+    height: 40,
+    borderRadius: 12,
+    backgroundColor: AppleColors.surface,
+    paddingHorizontal: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  searchInput: {
+    flex: 1,
+    color: AppleColors.textPrimary,
+    fontSize: 15,
+  },
+  cancelBtn: {
+    paddingVertical: 6,
+    paddingHorizontal: 4,
+  },
+  cancelText: {
+    color: AppleColors.accentBright,
+    fontSize: 16,
+    fontWeight: '500',
+  },
+  segmentedWrap: {
+    flexDirection: 'row',
+    backgroundColor: AppleColors.surface,
+    borderRadius: 10,
+    padding: 3,
+    gap: 4,
+  },
+  segmentPill: {
+    flex: 1,
+    paddingVertical: 7,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  segmentPillActive: {
+    backgroundColor: AppleColors.surfaceSecondary,
+  },
+  segmentText: {
+    color: AppleColors.textSecondary,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  segmentTextActive: {
+    color: '#FFFFFF',
   },
   recentWrap: {
     paddingTop: 14,
   },
-  sectionHeading: {
-    color: SpotifyColors.textPrimary,
-    fontSize: 16,
-    fontWeight: '800',
-    paddingHorizontal: 16,
-    marginBottom: 10,
-  },
-  clearRecentsWrap: {
+  recentHeaderRow: {
+    flexDirection: 'row',
     alignItems: 'center',
-    marginTop: 18,
-  },
-  clearRecentsBtn: {
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.28)',
-    borderRadius: 20,
+    justifyContent: 'space-between',
     paddingHorizontal: 18,
-    paddingVertical: 8,
+    marginBottom: 8,
   },
-  clearRecentsText: {
-    color: SpotifyColors.textPrimary,
-    fontSize: 13,
+  sectionHeading: {
+    color: AppleColors.textPrimary,
+    fontSize: 18,
     fontWeight: '700',
   },
-  pressedFade: {
-    opacity: 0.7,
+  clearText: {
+    color: AppleColors.accentBright,
+    fontSize: 15,
+    fontWeight: '500',
   },
-  suggestionsWrap: {
+  resultsWrap: {
     paddingTop: 6,
   },
   querySuggestionList: {
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(255,255,255,0.06)',
-    paddingBottom: 4,
-    marginBottom: 4,
+    marginBottom: 6,
   },
   querySuggestionRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 11,
-    gap: 14,
+    paddingVertical: 12,
+    paddingHorizontal: 18,
+    gap: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: AppleColors.separator,
   },
   querySuggestionText: {
     flex: 1,
-    color: SpotifyColors.textPrimary,
+    color: AppleColors.textPrimary,
     fontSize: 15,
-    fontWeight: '500',
   },
   entityList: {
-    paddingTop: 4,
+    marginTop: 4,
   },
   suggestionRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 8,
+    paddingVertical: 9,
+    paddingHorizontal: 18,
     gap: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: AppleColors.separator,
   },
   rowPressed: {
-    backgroundColor: 'rgba(255,255,255,0.06)',
+    backgroundColor: 'rgba(255, 255, 255, 0.06)',
   },
   suggestionMeta: {
     flex: 1,
-    justifyContent: 'center',
+    gap: 2,
   },
-  suggestionTitle: {
-    color: SpotifyColors.textPrimary,
-    fontSize: 15.5,
-    fontWeight: '600',
-  },
-  suggestionTitleActive: {
-    color: SpotifyColors.greenBright,
-  },
-  suggestionSubRow: {
+  suggestionTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    marginTop: 2,
+  },
+  suggestionTitle: {
+    flexShrink: 1,
+    color: AppleColors.textPrimary,
+    fontSize: 16,
+    fontWeight: '500',
+  },
+  suggestionTitleActive: {
+    color: AppleColors.accentBright,
+    fontWeight: '600',
   },
   explicitBadge: {
-    backgroundColor: SpotifyColors.explicitBadgeBg,
-    borderRadius: 2,
-    paddingHorizontal: 4,
-    paddingVertical: 1,
+    width: 14,
+    height: 14,
+    borderRadius: 3,
+    backgroundColor: AppleColors.explicitBadgeBg,
     alignItems: 'center',
     justifyContent: 'center',
   },
   explicitText: {
-    color: SpotifyColors.explicitBadgeText,
+    color: AppleColors.explicitBadgeText,
     fontSize: 9,
-    fontWeight: '900',
-    lineHeight: 11,
+    fontWeight: '800',
   },
   suggestionSub: {
-    color: SpotifyColors.textSecondary,
-    fontSize: 13,
-    fontWeight: '500',
-    flexShrink: 1,
+    color: AppleColors.textSecondary,
+    fontSize: 13.5,
   },
   trailingBtn: {
-    padding: 6,
+    padding: 4,
   },
   emptyState: {
     alignItems: 'center',
-    paddingHorizontal: 32,
     paddingTop: 56,
+    paddingHorizontal: 32,
     gap: 8,
   },
   emptyTitle: {
-    color: SpotifyColors.textPrimary,
+    color: AppleColors.textPrimary,
     fontSize: 18,
-    fontWeight: '800',
-    textAlign: 'center',
+    fontWeight: '700',
   },
   emptySubtitle: {
-    color: SpotifyColors.textSecondary,
+    color: AppleColors.textSecondary,
     fontSize: 14,
     textAlign: 'center',
+    lineHeight: 20,
   },
 });

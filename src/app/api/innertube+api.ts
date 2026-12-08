@@ -1,4 +1,4 @@
-import { Innertube } from 'youtubei.js';
+import type Innertube from 'youtubei.js';
 
 import {
   buildLocalSuggestions,
@@ -10,17 +10,28 @@ let serverInnertubePromise: Promise<Innertube> | null = null;
 
 function getServerInnertube(): Promise<Innertube> {
   if (!serverInnertubePromise) {
-    serverInnertubePromise = Innertube.create({
-      lang: 'en',
-      location: 'US',
-      retrieve_player: false,
-      retrieve_innertube_config: false,
-      generate_session_locally: true,
-      enable_session_cache: false,
-    }).catch((err) => {
-      serverInnertubePromise = null;
-      throw err;
-    });
+    // Guard Metro's import.meta.url shim when executing in Expo Server API routes
+    const g = globalThis as Record<string, unknown>;
+    if (!g.__ExpoImportMetaRegistry) {
+      g.__ExpoImportMetaRegistry = { url: '' };
+    }
+
+    serverInnertubePromise = import('youtubei.js')
+      .then((mod) => {
+        mod.Log.setLevel(mod.Log.Level.ERROR);
+        return mod.Innertube.create({
+          lang: 'en',
+          location: 'US',
+          retrieve_player: false,
+          retrieve_innertube_config: false,
+          generate_session_locally: true,
+          enable_session_cache: false,
+        });
+      })
+      .catch((err) => {
+        serverInnertubePromise = null;
+        throw err;
+      });
   }
   return serverInnertubePromise;
 }

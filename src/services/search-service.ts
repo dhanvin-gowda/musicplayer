@@ -24,16 +24,17 @@ let nativeInnertubePromise: Promise<Innertube> | null = null;
 async function getNativeInnertube(): Promise<Innertube> {
   if (!nativeInnertubePromise) {
     nativeInnertubePromise = import('youtubei.js')
-      .then((mod) =>
-        mod.default.create({
+      .then((mod) => {
+        mod.Log.setLevel(mod.Log.Level.ERROR);
+        return mod.default.create({
           lang: 'en',
           location: 'US',
           retrieve_player: false,
           retrieve_innertube_config: false,
           generate_session_locally: true,
           enable_session_cache: false,
-        })
-      )
+        });
+      })
       .catch((err) => {
         nativeInnertubePromise = null;
         throw err;

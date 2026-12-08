@@ -163,19 +163,25 @@ function mapResponsiveListItem(
   const duration = formatDurationSec(item.duration?.seconds);
   const cover = buildPaletteCover(`${rawTitle}-${artists}`, 'album', thumbUrl);
 
+  const videoId =
+    item.id ||
+    (item.endpoint?.payload?.videoId as string | undefined) ||
+    undefined;
+
   const track: SpotifyTrack = {
-    id: `ytm-${item.id ?? `${idx}-${rawTitle}`}`,
+    id: `ytm-${videoId ?? `${idx}-${rawTitle}`}`,
     title: rawTitle,
     artist: artists,
     album: albumName,
     durationLabel: item.duration?.text || duration.label,
     durationSec: duration.sec,
+    youtubeVideoId: videoId,
     explicit,
     cover,
     lyricsPreview: [
       `${rawTitle} — ${artists}`,
       `Release: ${albumName}`,
-      'InnerTube search suggestion metadata.',
+      'InnerTube track metadata.',
     ],
   };
 
@@ -304,6 +310,7 @@ export function parseInnerTubeMusicSearch(
                   album: 'Top Result',
                   durationLabel: '3:20',
                   durationSec: 200,
+                  youtubeVideoId: videoId,
                   explicit,
                   cover,
                   lyricsPreview: [`${cardTitle}`, cardSub],
