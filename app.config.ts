@@ -10,6 +10,10 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       process.env.JAMENDO_CLIENT_ID ??
       process.env.EXPO_PUBLIC_JAMENDO_CLIENT_ID ??
       '',
+    potProviderUrl:
+      process.env.POT_PROVIDER_URL ??
+      process.env.EXPO_PUBLIC_POT_PROVIDER_URL ??
+      '',
   },
 });
 

@@ -7,6 +7,8 @@ import {
   parseInnerTubeSuggestions,
   type SearchSuggestionResponse,
 } from '@/services/innertube-parser';
+import { getNativePoTokenProvider } from '@/services/poTokenService';
+import { isBotBlockedError } from '@/services/poTokenShared';
 
 export type {
   SearchSuggestionItem,
@@ -43,6 +45,23 @@ async function getNativeInnertube(): Promise<Innertube> {
   return nativeInnertubePromise;
 }
 
+const nativeSearchPoProvider = getNativePoTokenProvider(getNativeInnertube);
+
+async function applyNativeSearchPo(
+  yt: Innertube,
+  forceRefresh = false
+): Promise<boolean> {
+  const tokens = await nativeSearchPoProvider.getSessionTokens(forceRefresh);
+  if (!tokens?.poToken) return false;
+  if (tokens.visitorData && yt.session?.context?.client) {
+    yt.session.context.client.visitorData = tokens.visitorData;
+  }
+  if (yt.session) {
+    yt.session.po_token = tokens.poToken;
+  }
+  return true;
+}
+
 export async function searchSuggestions(
   rawQuery: string,
   signal?: AbortSignal,
@@ -75,12 +94,38 @@ export async function searchSuggestions(
         return buildLocalSuggestions(trimmed);
       }
 
-      if (mode === 'search') {
-        const searchRes = await yt.music.search(trimmed);
-        response = parseInnerTubeMusicSearch(trimmed, searchRes);
-      } else {
+      const executeQuery = async (): Promise<SearchSuggestionResponse> => {
+        if (mode === 'search') {
+          const searchRes = await yt.music.search(trimmed);
+          return parseInnerTubeMusicSearch(trimmed, searchRes);
+        }
         const sections = await yt.music.getSearchSuggestions(trimmed);
-        response = parseInnerTubeSuggestions(trimmed, sections);
+        return parseInnerTubeSuggestions(trimmed, sections);
+      };
+
+      try {
+        response = await executeQuery();
+        if (
+          response.querySuggestions.length === 0 &&
+          response.items.length === 0 &&
+          !signal?.aborted
+        ) {
+          const applied = await applyNativeSearchPo(yt, false);
+          if (applied && !signal?.aborted) {
+            response = await executeQuery();
+          }
+        }
+      } catch (err) {
+        if (isBotBlockedError(err) && !signal?.aborted) {
+          const applied = await applyNativeSearchPo(yt, true);
+          if (applied && !signal?.aborted) {
+            response = await executeQuery();
+          } else {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
       }
     }
 

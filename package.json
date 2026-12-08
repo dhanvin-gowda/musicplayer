@@ -5,6 +5,7 @@
   "dependencies": {
     "@expo/ui": "~58.1.0",
     "@expo/vector-icons": "^15.1.1",
+    "bgutils-js": "^4.0.3",
     "event-target-polyfill": "^0.0.4",
     "expo": "~58.1.1",
     "expo-audio": "~58.0.12",
@@ -21,6 +22,7 @@
     "expo-symbols": "~58.0.5",
     "expo-system-ui": "~58.0.7",
     "expo-web-browser": "~58.1.0",
+    "jsdom": "^31.0.1",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "react-native": "0.88.1",
@@ -36,6 +38,7 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
+    "@types/jsdom": "^30.0.0",
     "@types/react": "~19.3.0",
     "typescript": "~6.0.3"
   },
