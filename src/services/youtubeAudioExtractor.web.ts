@@ -7,9 +7,12 @@ export type { ExtractedAudioStream } from '@/services/youtubeAudioShared';
 
 const CACHE_LIMIT = 60;
 const webStreamCache = new Map<string, ExtractedAudioStream>();
+const forcedPoVideoIds = new Set<string>();
 
 export function invalidateYouTubeAudioStream(videoId: string): void {
-  webStreamCache.delete(videoId);
+  const cleanId = videoId.trim();
+  webStreamCache.delete(cleanId);
+  forcedPoVideoIds.add(cleanId);
 }
 
 /**
@@ -28,8 +31,11 @@ export async function resolveYouTubeAudioStream(
     return cached;
   }
 
+  const forcePo = forcedPoVideoIds.delete(cleanId);
+
   try {
-    const probeUrl = `/api/innertube-stream?videoId=${encodeURIComponent(cleanId)}&probe=1`;
+    const forceQuery = forcePo ? '&force=1' : '';
+    const probeUrl = `/api/innertube-stream?videoId=${encodeURIComponent(cleanId)}&probe=1${forceQuery}`;
     const res = await fetch(probeUrl, { signal });
     if (!res.ok || signal?.aborted) {
       return null;

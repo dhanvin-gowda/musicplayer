@@ -1,5 +1,6 @@
 import type Innertube from 'youtubei.js';
 
+import { getServerPoTokenProvider } from '@/services/serverPoToken';
 import {
   extractAudioStreamFromInnertube,
   type ExtractedAudioStream,
@@ -38,14 +39,32 @@ function getServerInnertube(): Promise<Innertube> {
   return serverInnertubePromise;
 }
 
-async function resolveStream(videoId: string): Promise<ExtractedAudioStream | null> {
-  const cached = serverStreamCache.get(videoId);
-  if (cached && cached.expiresAtMs > Date.now()) {
-    return cached;
+const serverPoProvider = getServerPoTokenProvider(getServerInnertube);
+
+async function resolveStream(
+  videoId: string,
+  forcePoToken = false
+): Promise<ExtractedAudioStream | null> {
+  if (forcePoToken) {
+    serverStreamCache.delete(videoId);
+    serverPoProvider.invalidate(videoId);
+  } else {
+    const cached = serverStreamCache.get(videoId);
+    if (cached && cached.expiresAtMs > Date.now()) {
+      return cached;
+    }
   }
 
   const yt = await getServerInnertube();
-  const extracted = await extractAudioStreamFromInnertube(yt, videoId);
+  const extracted = await extractAudioStreamFromInnertube(
+    yt,
+    videoId,
+    undefined,
+    {
+      poTokenProvider: serverPoProvider,
+      forcePoToken,
+    }
+  );
   if (!extracted) return null;
 
   if (serverStreamCache.size >= CACHE_LIMIT) {
@@ -61,13 +80,14 @@ export async function GET(request: Request): Promise<Response> {
   const url = new URL(request.url);
   const videoId = url.searchParams.get('videoId')?.trim() ?? '';
   const probe = url.searchParams.get('probe') === '1';
+  const force = url.searchParams.get('force') === '1';
 
   if (!VIDEO_ID_REGEX.test(videoId)) {
     return Response.json({ ok: false, error: 'Invalid videoId' }, { status: 400 });
   }
 
   try {
-    const stream = await resolveStream(videoId);
+    const stream = await resolveStream(videoId, force);
     if (!stream) {
       return Response.json(
         { ok: false, error: 'No direct audio stream available' },
@@ -80,6 +100,7 @@ export async function GET(request: Request): Promise<Response> {
         ok: true,
         durationSec: stream.durationSec,
         mimeType: stream.mimeType,
+        usedPoToken: Boolean(stream.usedPoToken),
       });
     }
 
@@ -91,10 +112,9 @@ export async function GET(request: Request): Promise<Response> {
 
     let upstream = await fetch(stream.url, { headers: upstreamHeaders });
 
-    // Retry once with a fresh InnerTube URL if the cached URL expired or returned 403
-    if ((upstream.status === 403 || upstream.status === 410) && serverStreamCache.has(videoId)) {
-      serverStreamCache.delete(videoId);
-      const refreshed = await resolveStream(videoId);
+    // Retry once forcing a fresh PO Token + InnerTube stream if upstream returned 403/410
+    if (upstream.status === 403 || upstream.status === 410) {
+      const refreshed = await resolveStream(videoId, true);
       if (refreshed) {
         const retryHeaders = new Headers(refreshed.headers);
         if (range) retryHeaders.set('Range', range);

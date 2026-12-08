@@ -8,6 +8,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { NowPlayingModal } from '@/components/apple-music/now-playing-modal';
+import { PoTokenBridge } from '@/components/player/po-token-bridge';
 import { YouTubePlayerBridge } from '@/components/spotify/youtube-player-bridge';
 import { AppleColors } from '@/constants/apple-music-theme';
 import { usePlayerStore } from '@/store/playerStore';
@@ -37,6 +38,7 @@ export default function RootLayout() {
           <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: AppleColors.background } }}>
             <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
           </Stack>
+          <PoTokenBridge />
           <YouTubePlayerBridge />
           <NowPlayingModal />
         </ThemeProvider>
