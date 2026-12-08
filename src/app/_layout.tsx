@@ -11,6 +11,7 @@ import { NowPlayingModal } from '@/components/apple-music/now-playing-modal';
 import { PoTokenBridge } from '@/components/player/po-token-bridge';
 import { YouTubePlayerBridge } from '@/components/spotify/youtube-player-bridge';
 import { AppleColors } from '@/constants/apple-music-theme';
+import { startActivityTracking } from '@/services/activityHistoryService';
 import { usePlayerStore } from '@/store/playerStore';
 
 const AppleMusicDarkTheme = {
@@ -28,6 +29,10 @@ const AppleMusicDarkTheme = {
 export default function RootLayout() {
   useEffect(() => {
     void usePlayerStore.getState().initialize();
+    const stopTracking = startActivityTracking();
+    return () => {
+      stopTracking();
+    };
   }, []);
 
   return (

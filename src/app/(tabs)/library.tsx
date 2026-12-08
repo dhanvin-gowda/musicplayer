@@ -1,7 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ActivityIndicator,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -22,6 +23,14 @@ import {
   MOCK_TRACKS,
 } from '@/data/mock-spotify';
 import { useAudioPlayer } from '@/hooks/useAudioPlayer';
+import {
+  clearActivityHistory,
+  formatActiveDuration,
+  formatSessionTimestamp,
+  getActivitySnapshot,
+  subscribeActivity,
+  type ActivitySnapshot,
+} from '@/services/activityHistoryService';
 
 type LibrarySection =
   | 'overview'
@@ -29,7 +38,8 @@ type LibrarySection =
   | 'Artists'
   | 'Albums'
   | 'Songs'
-  | 'Downloaded';
+  | 'Downloaded'
+  | 'History';
 
 const MENU_ROWS: {
   id: Exclude<LibrarySection, 'overview'>;
@@ -41,15 +51,46 @@ const MENU_ROWS: {
   { id: 'Albums', label: 'Albums', icon: 'disc-outline' },
   { id: 'Songs', label: 'Songs', icon: 'musical-note-outline' },
   { id: 'Downloaded', label: 'Downloaded', icon: 'arrow-down-circle-outline' },
+  { id: 'History', label: 'History', icon: 'time-outline' },
 ];
 
 export default function AppleMusicLibraryScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const { currentTrack, isPlaying, selectTrack } = useAudioPlayer();
+  const {
+    currentTrack,
+    isPlaying,
+    userId,
+    savedSongs,
+    isLoadingLibrary,
+    isTrackLiked,
+    playStoredLibrarySong,
+    refreshSavedSongs,
+    toggleSaveTrack,
+    selectTrack,
+  } = useAudioPlayer();
 
   const [section, setSection] = useState<LibrarySection>('overview');
   const [sortAZ, setSortAZ] = useState(false);
+  const [activity, setActivity] = useState<ActivitySnapshot>(() =>
+    getActivitySnapshot()
+  );
+
+  useEffect(() => {
+    const unsubscribe = subscribeActivity(setActivity);
+    return () => {
+      unsubscribe();
+    };
+  }, []);
+
+  const maxDailySec = useMemo(
+    () =>
+      activity.dailyEntries.reduce(
+        (max, entry) => Math.max(max, entry.seconds),
+        1
+      ),
+    [activity.dailyEntries]
+  );
 
   const collections = useMemo(() => {
     const base = LIBRARY_ORDER.map((id) => MOCK_COLLECTIONS[id]).filter(Boolean);
@@ -68,6 +109,11 @@ export default function AppleMusicLibraryScreen() {
     return filtered;
   }, [section, sortAZ]);
 
+  const sortedSavedSongs = useMemo(() => {
+    if (!sortAZ) return savedSongs;
+    return [...savedSongs].sort((a, b) => a.title.localeCompare(b.title));
+  }, [savedSongs, sortAZ]);
+
   return (
     <View style={styles.root}>
       <ScrollView
@@ -79,13 +125,36 @@ export default function AppleMusicLibraryScreen() {
         {/* Top Bar / Drill-down Back */}
         {section === 'overview' ? (
           <View style={styles.headerRow}>
-            <Text style={styles.largeTitle}>Library</Text>
-            <Pressable
-              hitSlop={10}
-              onPress={() => setSortAZ((prev) => !prev)}
-              style={styles.editBtn}>
-              <Text style={styles.editBtnText}>{sortAZ ? 'Recent' : 'Sort A-Z'}</Text>
-            </Pressable>
+            <View>
+              <Text style={styles.largeTitle}>Library</Text>
+              {userId ? (
+                <Text style={styles.userIdLabel}>
+                  ID: {userId.slice(0, 8)} • {savedSongs.length} Saved
+                </Text>
+              ) : null}
+            </View>
+            <View style={styles.headerActions}>
+              <Pressable
+                hitSlop={10}
+                onPress={() => void refreshSavedSongs()}
+                style={styles.iconBtn}>
+                {isLoadingLibrary ? (
+                  <ActivityIndicator size="small" color={AppleColors.accentBright} />
+                ) : (
+                  <Ionicons
+                    name="refresh"
+                    size={19}
+                    color={AppleColors.accentBright}
+                  />
+                )}
+              </Pressable>
+              <Pressable
+                hitSlop={10}
+                onPress={() => setSortAZ((prev) => !prev)}
+                style={styles.editBtn}>
+                <Text style={styles.editBtnText}>{sortAZ ? 'Recent' : 'Sort A-Z'}</Text>
+              </Pressable>
+            </View>
           </View>
         ) : (
           <View style={styles.drillHeader}>
@@ -100,11 +169,21 @@ export default function AppleMusicLibraryScreen() {
               />
               <Text style={styles.backToLibraryText}>Library</Text>
             </Pressable>
-            <Text style={styles.drillTitle}>{section}</Text>
+            <View style={styles.drillTitleRow}>
+              <Text style={styles.drillTitle}>{section}</Text>
+              {section === 'History' ? (
+                <Pressable
+                  hitSlop={10}
+                  onPress={() => void clearActivityHistory()}
+                  style={styles.editBtn}>
+                  <Text style={styles.editBtnText}>Clear</Text>
+                </Pressable>
+              ) : null}
+            </View>
           </View>
         )}
 
-        {/* Overview Mode: Apple Music Red Icon Category List + Recently Added Grid */}
+        {/* Overview Mode: Category Menu + Stored Songs + Recently Added Grid */}
         {section === 'overview' ? (
           <>
             <View style={styles.menuGroup}>
@@ -127,14 +206,67 @@ export default function AppleMusicLibraryScreen() {
                       index < MENU_ROWS.length - 1 && styles.menuRowBorder,
                     ]}>
                     <Text style={styles.menuRowLabel}>{row.label}</Text>
-                    <Ionicons
-                      name="chevron-forward"
-                      size={18}
-                      color={AppleColors.textMuted}
-                    />
+                    <View style={styles.menuRightMeta}>
+                      {row.id === 'Songs' && savedSongs.length > 0 ? (
+                        <Text style={styles.countBadge}>{savedSongs.length}</Text>
+                      ) : row.id === 'History' ? (
+                        <Text style={styles.countBadge}>
+                          {formatActiveDuration(activity.todayActiveSec)}
+                        </Text>
+                      ) : null}
+                      <Ionicons
+                        name="chevron-forward"
+                        size={18}
+                        color={AppleColors.textMuted}
+                      />
+                    </View>
                   </View>
                 </Pressable>
               ))}
+            </View>
+
+            {/* Stored Songs from Supabase */}
+            <View style={styles.savedSection}>
+              <View style={styles.sectionHeaderInline}>
+                <Text style={styles.sectionTitle}>Saved Music</Text>
+                {savedSongs.length > 0 ? (
+                  <Pressable onPress={() => setSection('Songs')}>
+                    <Text style={styles.seeAllText}>See All</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+
+              {savedSongs.length > 0 ? (
+                <View style={styles.songsList}>
+                  {sortedSavedSongs.slice(0, 6).map((track) => (
+                    <TrackRow
+                      key={track.id}
+                      track={track}
+                      isActive={currentTrack.id === track.id}
+                      isPlaying={isPlaying && currentTrack.id === track.id}
+                      isSaved={isTrackLiked(track.id)}
+                      onSavePress={() => void toggleSaveTrack(track)}
+                      onPress={() =>
+                        void playStoredLibrarySong(track, sortedSavedSongs)
+                      }
+                    />
+                  ))}
+                </View>
+              ) : (
+                <View style={styles.emptySavedCard}>
+                  <Ionicons
+                    name="star-outline"
+                    size={22}
+                    color={AppleColors.accentBright}
+                  />
+                  <View style={styles.emptySavedText}>
+                    <Text style={styles.emptySavedTitle}>No saved music yet</Text>
+                    <Text style={styles.emptySavedSub}>
+                      Tap the star icon on any song in Search or Now Playing to store its metadata & URL here.
+                    </Text>
+                  </View>
+                </View>
+              )}
             </View>
 
             <View style={styles.recentHeaderRow}>
@@ -169,26 +301,173 @@ export default function AppleMusicLibraryScreen() {
                       {item.title}
                     </Text>
                     <Text numberOfLines={1} style={styles.gridSub}>
-                      {item.creator}
+                      {item.id === 'liked' && savedSongs.length > 0
+                        ? `${savedSongs.length} saved songs`
+                        : item.creator}
                     </Text>
                   </Pressable>
                 );
               })}
             </View>
           </>
-        ) : section === 'Songs' || section === 'Downloaded' ? (
+        ) : section === 'Songs' ? (
           <View style={styles.songsList}>
-            {(section === 'Downloaded' ? MOCK_TRACKS.slice(0, 6) : MOCK_TRACKS).map(
-              (track) => (
+            {sortedSavedSongs.length > 0 ? (
+              sortedSavedSongs.map((track) => (
                 <TrackRow
                   key={track.id}
                   track={track}
                   isActive={currentTrack.id === track.id}
                   isPlaying={isPlaying && currentTrack.id === track.id}
-                  onPress={() => selectTrack(track, section, MOCK_TRACKS)}
+                  isSaved={isTrackLiked(track.id)}
+                  onSavePress={() => void toggleSaveTrack(track)}
+                  onPress={() =>
+                    void playStoredLibrarySong(track, sortedSavedSongs)
+                  }
                 />
-              )
+              ))
+            ) : (
+              <View style={styles.emptySavedCard}>
+                <Ionicons
+                  name="musical-notes-outline"
+                  size={22}
+                  color={AppleColors.accentBright}
+                />
+                <View style={styles.emptySavedText}>
+                  <Text style={styles.emptySavedTitle}>No stored songs yet</Text>
+                  <Text style={styles.emptySavedSub}>
+                    Search and star songs to store their playable URL in Supabase.
+                  </Text>
+                </View>
+              </View>
             )}
+          </View>
+        ) : section === 'History' ? (
+          <View style={styles.historyWrap}>
+            {/* Top Live Timers */}
+            <View style={styles.historyStatsRow}>
+              <View style={styles.historyStatCard}>
+                <Text style={styles.historyStatLabel}>ACTIVE TODAY</Text>
+                <Text style={styles.historyStatValue}>
+                  {formatActiveDuration(activity.todayActiveSec)}
+                </Text>
+              </View>
+
+              <View style={styles.historyStatCard}>
+                <Text style={styles.historyStatLabel}>TOTAL APP TIME</Text>
+                <Text style={styles.historyStatValue}>
+                  {formatActiveDuration(activity.totalActiveSec)}
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.currentSessionBanner}>
+              <View style={styles.liveDot} />
+              <Text style={styles.currentSessionLabel}>Current Session</Text>
+              <Text style={styles.currentSessionValue}>
+                {formatActiveDuration(activity.currentSessionSec)}
+              </Text>
+            </View>
+
+            {/* Daily Breakdown */}
+            <View style={styles.historySection}>
+              <Text style={styles.historySectionTitle}>Daily Breakdown</Text>
+              {activity.dailyEntries.length > 0 ? (
+                <View style={styles.historyCardGroup}>
+                  {activity.dailyEntries.map((entry, idx) => {
+                    const ratio = Math.max(
+                      0.06,
+                      Math.min(1, entry.seconds / maxDailySec)
+                    );
+                    return (
+                      <View
+                        key={entry.dateKey}
+                        style={[
+                          styles.dailyRow,
+                          idx < activity.dailyEntries.length - 1 &&
+                            styles.historyRowBorder,
+                        ]}>
+                        <View style={styles.dailyTopRow}>
+                          <Text style={styles.dailyDate}>{entry.label}</Text>
+                          <Text style={styles.dailyTime}>
+                            {formatActiveDuration(entry.seconds)}
+                          </Text>
+                        </View>
+                        <View style={styles.dailyBarTrack}>
+                          <View
+                            style={[
+                              styles.dailyBarFill,
+                              { width: `${Math.round(ratio * 100)}%` },
+                            ]}
+                          />
+                        </View>
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : (
+                <Text style={styles.historyEmptyText}>
+                  Daily active timings will appear here as you use the app.
+                </Text>
+              )}
+            </View>
+
+            {/* Recent App Sessions */}
+            <View style={styles.historySection}>
+              <Text style={styles.historySectionTitle}>Recent Sessions</Text>
+              {activity.sessions.length > 0 ? (
+                <View style={styles.historyCardGroup}>
+                  {activity.sessions.map((session, idx) => (
+                    <View
+                      key={session.id}
+                      style={[
+                        styles.sessionRow,
+                        idx < activity.sessions.length - 1 &&
+                          styles.historyRowBorder,
+                      ]}>
+                      <View style={styles.sessionMeta}>
+                        <View style={styles.sessionTitleRow}>
+                          <Text style={styles.sessionTime}>
+                            {formatSessionTimestamp(session.startedAt)}
+                          </Text>
+                          {session.isActive ? (
+                            <View style={styles.activeBadge}>
+                              <Text style={styles.activeBadgeText}>LIVE</Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <Text style={styles.sessionSub}>
+                          {session.isActive
+                            ? 'Currently active in app'
+                            : `Ended ${formatSessionTimestamp(session.endedAt)}`}
+                        </Text>
+                      </View>
+                      <Text style={styles.sessionDuration}>
+                        {formatActiveDuration(session.durationSec)}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ) : (
+                <Text style={styles.historyEmptyText}>
+                  No recorded sessions yet.
+                </Text>
+              )}
+            </View>
+          </View>
+        ) : section === 'Downloaded' ? (
+          <View style={styles.songsList}>
+            {MOCK_TRACKS.slice(0, 6).map((track) => (
+              <TrackRow
+                key={track.id}
+                track={track}
+                isActive={currentTrack.id === track.id}
+                isPlaying={isPlaying && currentTrack.id === track.id}
+                isSaved={isTrackLiked(track.id)}
+                onSavePress={() => void toggleSaveTrack(track)}
+                onPress={() => selectTrack(track, section, MOCK_TRACKS)}
+              />
+            ))}
           </View>
         ) : (
           <View style={styles.gridWrap}>
@@ -249,6 +528,20 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: -0.8,
   },
+  userIdLabel: {
+    color: AppleColors.textMuted,
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: 1,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  iconBtn: {
+    padding: 4,
+  },
   editBtn: {
     paddingVertical: 4,
     paddingHorizontal: 6,
@@ -273,6 +566,12 @@ const styles = StyleSheet.create({
     color: AppleColors.accentBright,
     fontSize: 17,
     fontWeight: '500',
+  },
+  drillTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingRight: 4,
   },
   drillTitle: {
     paddingHorizontal: 4,
@@ -310,6 +609,56 @@ const styles = StyleSheet.create({
     fontSize: 19,
     fontWeight: '500',
     letterSpacing: -0.2,
+  },
+  menuRightMeta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  countBadge: {
+    color: AppleColors.textSecondary,
+    fontSize: 15,
+    fontWeight: '500',
+  },
+  savedSection: {
+    paddingTop: 22,
+  },
+  sectionHeaderInline: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 18,
+    marginBottom: 8,
+  },
+  seeAllText: {
+    color: AppleColors.accentBright,
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  emptySavedCard: {
+    marginHorizontal: 18,
+    padding: 14,
+    borderRadius: 12,
+    backgroundColor: AppleColors.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: AppleColors.borderSubtle,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  emptySavedText: {
+    flex: 1,
+    gap: 2,
+  },
+  emptySavedTitle: {
+    color: AppleColors.textPrimary,
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  emptySavedSub: {
+    color: AppleColors.textSecondary,
+    fontSize: 13,
+    lineHeight: 18,
   },
   recentHeaderRow: {
     paddingHorizontal: 18,
@@ -352,5 +701,163 @@ const styles = StyleSheet.create({
   },
   songsList: {
     marginTop: 4,
+  },
+  historyWrap: {
+    paddingHorizontal: 18,
+    gap: 18,
+  },
+  historyStatsRow: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  historyStatCard: {
+    flex: 1,
+    backgroundColor: AppleColors.surface,
+    borderRadius: 14,
+    padding: 14,
+    gap: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: AppleColors.borderSubtle,
+  },
+  historyStatLabel: {
+    color: AppleColors.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+  },
+  historyStatValue: {
+    color: AppleColors.textPrimary,
+    fontSize: 20,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  currentSessionBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: AppleColors.surface,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: AppleColors.borderSubtle,
+  },
+  liveDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: AppleColors.accentBright,
+  },
+  currentSessionLabel: {
+    flex: 1,
+    color: AppleColors.textPrimary,
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  currentSessionValue: {
+    color: AppleColors.accentBright,
+    fontSize: 15,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  historySection: {
+    gap: 10,
+  },
+  historySectionTitle: {
+    color: AppleColors.textPrimary,
+    fontSize: 20,
+    fontWeight: '700',
+    letterSpacing: -0.3,
+  },
+  historyCardGroup: {
+    backgroundColor: AppleColors.surface,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: AppleColors.borderSubtle,
+    overflow: 'hidden',
+  },
+  historyRowBorder: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: AppleColors.separator,
+  },
+  dailyRow: {
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    gap: 8,
+  },
+  dailyTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  dailyDate: {
+    color: AppleColors.textPrimary,
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  dailyTime: {
+    color: AppleColors.textSecondary,
+    fontSize: 14,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  dailyBarTrack: {
+    height: 5,
+    borderRadius: 2.5,
+    backgroundColor: 'rgba(255, 255, 255, 0.10)',
+    overflow: 'hidden',
+  },
+  dailyBarFill: {
+    height: '100%',
+    borderRadius: 2.5,
+    backgroundColor: AppleColors.accentBright,
+  },
+  sessionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    gap: 10,
+  },
+  sessionMeta: {
+    flex: 1,
+    gap: 2,
+  },
+  sessionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  sessionTime: {
+    color: AppleColors.textPrimary,
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  activeBadge: {
+    backgroundColor: AppleColors.accentSoft,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+  },
+  activeBadgeText: {
+    color: AppleColors.accentBright,
+    fontSize: 9.5,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  sessionSub: {
+    color: AppleColors.textSecondary,
+    fontSize: 12.5,
+  },
+  sessionDuration: {
+    color: AppleColors.textPrimary,
+    fontSize: 14.5,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  historyEmptyText: {
+    color: AppleColors.textSecondary,
+    fontSize: 13.5,
   },
 });

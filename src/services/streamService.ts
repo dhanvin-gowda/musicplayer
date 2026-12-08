@@ -25,11 +25,24 @@ export interface JamendoTrackResult {
   id?: string;
   name?: string;
   duration?: number;
+  artist_id?: string;
   artist_name?: string;
   album_name?: string;
   image?: string;
   album_image?: string;
   audio?: string;
+  musicinfo?: {
+    tags?: {
+      genres?: string[];
+      instruments?: string[];
+      vartags?: string[];
+    };
+  };
+}
+
+export interface RankedJamendoSearchResult {
+  directTracks: SpotifyTrack[];
+  similarTracks: SpotifyTrack[];
 }
 
 interface JamendoTracksPayload {
@@ -50,6 +63,7 @@ const ACCENT_PALETTES: readonly (readonly [string, string, string])[] = [
 const CACHE_LIMIT = 80;
 const streamCache = new Map<string, ResolvedStream>();
 const playableSearchCache = new Map<string, SpotifyTrack[]>();
+const rankedJamendoCache = new Map<string, RankedJamendoSearchResult>();
 
 function getJamendoClientId(): string {
   const fromExtra = Constants.expoConfig?.extra?.jamendoClientId;
@@ -468,6 +482,154 @@ export async function resolveEmbeddableVideoFallback(
   return null;
 }
 
+function mapJamendoEntryToTrack(
+  entry: JamendoTrackResult,
+  idx: number,
+  subtitleNote = 'Full-length Creative Commons stream via Jamendo.'
+): SpotifyTrack {
+  const title = entry.name?.trim() || 'Untitled Track';
+  const artist = entry.artist_name?.trim() || 'Independent Artist';
+  const album = entry.album_name?.trim() || 'Single';
+  const imageUrl = entry.album_image || entry.image || undefined;
+  const duration = formatDurationSec(entry.duration);
+
+  return {
+    id: `jamendo-${entry.id ?? `${idx}-${title}`}`,
+    title,
+    artist,
+    album,
+    durationLabel: duration.label,
+    durationSec: duration.sec,
+    audioUrl: entry.audio,
+    explicit: false,
+    cover: buildPaletteCover(`${title}-${artist}`, imageUrl),
+    lyricsPreview: [`${title} — ${artist}`, `Album: ${album}`, subtitleNote],
+  };
+}
+
+function scoreJamendoEntry(entry: JamendoTrackResult, rawQuery: string): number {
+  const normQuery = normalizeMatchText(rawQuery);
+  const queryTokens = tokenize(rawQuery);
+  if (!normQuery || queryTokens.length === 0) return 0;
+
+  const title = normalizeMatchText(entry.name ?? '');
+  const artist = normalizeMatchText(entry.artist_name ?? '');
+  const combined = `${title} ${artist}`.trim();
+  const titleTokens = new Set(tokenize(entry.name ?? ''));
+  const combinedTokens = new Set(tokenize(combined));
+
+  let score = 0;
+  if (title === normQuery) score += 140;
+  else if (artist === normQuery) score += 110;
+  else if (title.startsWith(normQuery)) score += 85;
+  else if (title.includes(normQuery)) score += 60;
+  else if (combined.includes(normQuery)) score += 48;
+
+  let combinedHits = 0;
+  let titleHits = 0;
+  for (const t of queryTokens) {
+    if (combinedTokens.has(t)) combinedHits += 1;
+    if (titleTokens.has(t)) titleHits += 1;
+  }
+
+  score += (combinedHits / queryTokens.length) * 50;
+  score += (titleHits / queryTokens.length) * 30;
+  return score;
+}
+
+/**
+ * Searches Jamendo for direct playable matches sorted by similarity at the top,
+ * followed by stylistically similar Jamendo tracks using genre/mood tags or artist.
+ */
+export async function searchPlayableJamendoRanked(
+  rawQuery: string,
+  signal?: AbortSignal
+): Promise<RankedJamendoSearchResult> {
+  const trimmed = rawQuery.trim();
+  const cacheKey = trimmed.toLowerCase();
+  if (!trimmed) return { directTracks: [], similarTracks: [] };
+
+  const cached = rankedJamendoCache.get(cacheKey);
+  if (cached) return cached;
+
+  const clientId = getJamendoClientId();
+  if (!clientId) return { directTracks: [], similarTracks: [] };
+
+  const rawDirect = await queryJamendoTracks(
+    clientId,
+    {
+      search: trimmed,
+      include: 'musicinfo',
+    },
+    signal,
+    18
+  );
+
+  const scoredDirect = [...rawDirect].sort(
+    (a, b) => scoreJamendoEntry(b, trimmed) - scoreJamendoEntry(a, trimmed)
+  );
+  const directTracks = scoredDirect.map((entry, idx) =>
+    mapJamendoEntryToTrack(entry, idx)
+  );
+
+  const directIds = new Set(scoredDirect.map((e) => e.id).filter(Boolean));
+  const topEntry = scoredDirect[0];
+  let similarRaw: JamendoTrackResult[] = [];
+
+  if (topEntry && !signal?.aborted) {
+    const genres = topEntry.musicinfo?.tags?.genres ?? [];
+    const vartags = topEntry.musicinfo?.tags?.vartags ?? [];
+    const tagList = [...genres, ...vartags].filter(Boolean).slice(0, 3);
+
+    try {
+      if (tagList.length > 0) {
+        similarRaw = await queryJamendoTracks(
+          clientId,
+          {
+            fuzzytags: tagList.join('+'),
+            order: 'popularity_total',
+          },
+          signal,
+          16
+        );
+      } else if (topEntry.artist_name) {
+        similarRaw = await queryJamendoTracks(
+          clientId,
+          {
+            search: topEntry.artist_name,
+            order: 'popularity_total',
+          },
+          signal,
+          14
+        );
+      }
+    } catch {
+      similarRaw = [];
+    }
+  }
+
+  const similarTracks = similarRaw
+    .filter((entry) => !entry.id || !directIds.has(entry.id))
+    .slice(0, 14)
+    .map((entry, idx) =>
+      mapJamendoEntryToTrack(
+        entry,
+        idx,
+        'Similar Creative Commons track via Jamendo.'
+      )
+    );
+
+  const result: RankedJamendoSearchResult = { directTracks, similarTracks };
+  if (rankedJamendoCache.size >= CACHE_LIMIT) {
+    const oldest = rankedJamendoCache.keys().next().value;
+    if (oldest) rankedJamendoCache.delete(oldest);
+  }
+  rankedJamendoCache.set(cacheKey, result);
+  playableSearchCache.set(cacheKey, directTracks);
+
+  return result;
+}
+
 /**
  * Searches Jamendo directly for playable full-length tracks matching `rawQuery`.
  */
@@ -475,53 +637,6 @@ export async function searchPlayableJamendoTracks(
   rawQuery: string,
   signal?: AbortSignal
 ): Promise<SpotifyTrack[]> {
-  const trimmed = rawQuery.trim();
-  const cacheKey = trimmed.toLowerCase();
-  if (!trimmed) return [];
-
-  const cached = playableSearchCache.get(cacheKey);
-  if (cached) return cached;
-
-  const clientId = getJamendoClientId();
-  if (!clientId) return [];
-
-  const results = await queryJamendoTracks(
-    clientId,
-    { search: trimmed },
-    signal,
-    15
-  );
-
-  const tracks: SpotifyTrack[] = results.map((entry, idx) => {
-    const title = entry.name?.trim() || 'Untitled Track';
-    const artist = entry.artist_name?.trim() || 'Independent Artist';
-    const album = entry.album_name?.trim() || 'Single';
-    const imageUrl = entry.album_image || entry.image || undefined;
-    const duration = formatDurationSec(entry.duration);
-
-    return {
-      id: `jamendo-${entry.id ?? `${idx}-${title}`}`,
-      title,
-      artist,
-      album,
-      durationLabel: duration.label,
-      durationSec: duration.sec,
-      audioUrl: entry.audio,
-      explicit: false,
-      cover: buildPaletteCover(`${title}-${artist}`, imageUrl),
-      lyricsPreview: [
-        `${title} — ${artist}`,
-        `Album: ${album}`,
-        'Full-length Creative Commons stream via Jamendo.',
-      ],
-    };
-  });
-
-  if (playableSearchCache.size >= CACHE_LIMIT) {
-    const oldest = playableSearchCache.keys().next().value;
-    if (oldest) playableSearchCache.delete(oldest);
-  }
-  playableSearchCache.set(cacheKey, tracks);
-
-  return tracks;
+  const { directTracks } = await searchPlayableJamendoRanked(rawQuery, signal);
+  return directTracks;
 }

@@ -62,6 +62,71 @@ async function applyNativeSearchPo(
   return true;
 }
 
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+  } catch {
+    return null;
+  }
+}
+
+async function runEnrichedNativeSearch(
+  yt: Innertube,
+  trimmed: string,
+  mode: SearchMode,
+  signal?: AbortSignal
+): Promise<SearchSuggestionResponse> {
+  if (mode === 'suggest') {
+    const sections = await yt.music.getSearchSuggestions(trimmed);
+    return parseInnerTubeSuggestions(trimmed, sections);
+  }
+
+  const [allRes, songRes, suggestRes] = await Promise.all([
+    yt.music.search(trimmed),
+    yt.music.search(trimmed, { type: 'song' }).catch(() => null),
+    yt.music.getSearchSuggestions(trimmed).catch(() => null),
+  ]);
+
+  if (signal?.aborted) {
+    return buildLocalSuggestions(trimmed);
+  }
+
+  const querySuggestions = suggestRes
+    ? parseInnerTubeSuggestions(trimmed, suggestRes).querySuggestions
+    : undefined;
+
+  const initialParsed = parseInnerTubeMusicSearch(trimmed, allRes, {
+    songSearch: songRes,
+    querySuggestions,
+  });
+
+  const topSongVideoId = initialParsed.items.find(
+    (item) => item.kind === 'song' && item.track?.youtubeVideoId
+  )?.track?.youtubeVideoId;
+
+  if (!topSongVideoId || signal?.aborted) {
+    return initialParsed;
+  }
+
+  const upNextPanel = await withTimeout(
+    yt.music.getUpNext(topSongVideoId, true),
+    3500
+  );
+
+  if (!upNextPanel || signal?.aborted) {
+    return initialParsed;
+  }
+
+  return parseInnerTubeMusicSearch(trimmed, allRes, {
+    songSearch: songRes,
+    upNext: upNextPanel,
+    querySuggestions,
+  });
+}
+
 export async function searchSuggestions(
   rawQuery: string,
   signal?: AbortSignal,
@@ -70,7 +135,7 @@ export async function searchSuggestions(
   const trimmed = rawQuery.trim();
   const normalizedKey = `${mode}:${trimmed.toLowerCase()}`;
   if (!trimmed) {
-    return { querySuggestions: [], items: [], source: 'local' };
+    return { querySuggestions: [], items: [], similarItems: [], source: 'local' };
   }
 
   const cached = searchCache.get(normalizedKey);
@@ -94,17 +159,8 @@ export async function searchSuggestions(
         return buildLocalSuggestions(trimmed);
       }
 
-      const executeQuery = async (): Promise<SearchSuggestionResponse> => {
-        if (mode === 'search') {
-          const searchRes = await yt.music.search(trimmed);
-          return parseInnerTubeMusicSearch(trimmed, searchRes);
-        }
-        const sections = await yt.music.getSearchSuggestions(trimmed);
-        return parseInnerTubeSuggestions(trimmed, sections);
-      };
-
       try {
-        response = await executeQuery();
+        response = await runEnrichedNativeSearch(yt, trimmed, mode, signal);
         if (
           response.querySuggestions.length === 0 &&
           response.items.length === 0 &&
@@ -112,14 +168,14 @@ export async function searchSuggestions(
         ) {
           const applied = await applyNativeSearchPo(yt, false);
           if (applied && !signal?.aborted) {
-            response = await executeQuery();
+            response = await runEnrichedNativeSearch(yt, trimmed, mode, signal);
           }
         }
       } catch (err) {
         if (isBotBlockedError(err) && !signal?.aborted) {
           const applied = await applyNativeSearchPo(yt, true);
           if (applied && !signal?.aborted) {
-            response = await executeQuery();
+            response = await runEnrichedNativeSearch(yt, trimmed, mode, signal);
           } else {
             throw err;
           }
