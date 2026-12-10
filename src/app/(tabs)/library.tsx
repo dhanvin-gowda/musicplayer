@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { AccountModal } from '@/components/apple-music/account-modal';
 import { Artwork } from '@/components/apple-music/artwork';
 import { TrackRow } from '@/components/apple-music/track-row';
 import {
@@ -23,6 +24,7 @@ import {
   MOCK_TRACKS,
 } from '@/data/mock-spotify';
 import { useAudioPlayer } from '@/hooks/useAudioPlayer';
+import { useAuthStore } from '@/store/authStore';
 import {
   clearActivityHistory,
   formatActiveDuration,
@@ -70,6 +72,8 @@ export default function AppleMusicLibraryScreen() {
     selectTrack,
   } = useAudioPlayer();
 
+  const user = useAuthStore((s) => s.user);
+  const [accountOpen, setAccountOpen] = useState(false);
   const [section, setSection] = useState<LibrarySection>('overview');
   const [sortAZ, setSortAZ] = useState(false);
   const [activity, setActivity] = useState<ActivitySnapshot>(() =>
@@ -125,15 +129,26 @@ export default function AppleMusicLibraryScreen() {
         {/* Top Bar / Drill-down Back */}
         {section === 'overview' ? (
           <View style={styles.headerRow}>
-            <View>
+            <View style={{ flex: 1, paddingRight: 10 }}>
               <Text style={styles.largeTitle}>Library</Text>
-              {userId ? (
-                <Text style={styles.userIdLabel}>
-                  ID: {userId.slice(0, 8)} • {savedSongs.length} Saved
+              {user || userId ? (
+                <Text numberOfLines={1} style={styles.userIdLabel}>
+                  {user?.fullName || user?.email || `ID: ${userId?.slice(0, 8)}`} •{' '}
+                  {savedSongs.length} Saved
                 </Text>
               ) : null}
             </View>
             <View style={styles.headerActions}>
+              <Pressable
+                hitSlop={10}
+                onPress={() => setAccountOpen(true)}
+                style={styles.iconBtn}>
+                <Ionicons
+                  name="person-circle-outline"
+                  size={22}
+                  color={AppleColors.accentBright}
+                />
+              </Pressable>
               <Pressable
                 hitSlop={10}
                 onPress={() => void refreshSavedSongs()}
@@ -506,6 +521,10 @@ export default function AppleMusicLibraryScreen() {
           </View>
         )}
       </ScrollView>
+      <AccountModal
+        visible={accountOpen}
+        onClose={() => setAccountOpen(false)}
+      />
     </View>
   );
 }

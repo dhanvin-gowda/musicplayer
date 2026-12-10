@@ -33,6 +33,11 @@ const TAB_CONFIG: Record<
     activeIcon: 'grid',
     inactiveIcon: 'grid-outline',
   },
+  room: {
+    label: 'Room',
+    activeIcon: 'people',
+    inactiveIcon: 'people-outline',
+  },
   library: {
     label: 'Library',
     activeIcon: 'albums',

@@ -116,6 +116,79 @@ export function mapStoredRowToTrack(row: StoredUserSongRow): SpotifyTrack {
   };
 }
 
+export type EmailLookupResult = 'exists' | 'not_found' | 'unknown';
+
+/**
+ * Checks whether an email is already registered in `public.app_users`.
+ * Returns 'unknown' gracefully if Supabase is unconfigured, offline, or migration 002 is not applied.
+ */
+export async function checkEmailExistsInSupabase(
+  rawEmail: string
+): Promise<EmailLookupResult> {
+  const email = rawEmail.trim().toLowerCase();
+  if (!email) return 'unknown';
+
+  const supabase = getSupabaseClient();
+  if (!supabase) return 'unknown';
+
+  try {
+    const { data, error } = await supabase
+      .from('app_users')
+      .select('id')
+      .ilike('email', email)
+      .limit(1);
+
+    if (error) {
+      return 'unknown';
+    }
+
+    return Array.isArray(data) && data.length > 0 ? 'exists' : 'not_found';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * Registers or updates a user row in Supabase `app_users`.
+ */
+export async function syncAppUserRecord(
+  userId: string,
+  profile?: { email?: string; fullName?: string }
+): Promise<void> {
+  const cleanId = userId.trim();
+  if (!cleanId) return;
+
+  const supabase = getSupabaseClient();
+  if (!supabase) return;
+
+  const now = new Date().toISOString();
+  const payload: Record<string, string> = {
+    id: cleanId,
+    last_seen_at: now,
+  };
+  if (profile?.email?.trim()) {
+    payload.email = profile.email.trim().toLowerCase();
+  }
+  if (profile?.fullName?.trim()) {
+    payload.full_name = profile.fullName.trim();
+  }
+
+  try {
+    const { error } = await supabase
+      .from('app_users')
+      .upsert(payload, { onConflict: 'id' });
+
+    // Fall back to base columns if migration 002_user_auth_emails.sql has not been applied yet
+    if (error && (payload.email || payload.full_name)) {
+      await supabase
+        .from('app_users')
+        .upsert({ id: cleanId, last_seen_at: now }, { onConflict: 'id' });
+    }
+  } catch {
+    // Non-fatal if offline or migration has not been run yet
+  }
+}
+
 /**
  * Checks if a unique userId is already stored; if not, creates one via expo-crypto
  * and registers/updates the user row in Supabase `app_users`.
@@ -131,20 +204,7 @@ export async function ensureUserId(): Promise<string> {
     await AsyncStorage.setItem(USER_ID_STORAGE_KEY, userId);
   }
 
-  const supabase = getSupabaseClient();
-  if (supabase) {
-    try {
-      await supabase.from('app_users').upsert(
-        {
-          id: userId,
-          last_seen_at: new Date().toISOString(),
-        },
-        { onConflict: 'id' }
-      );
-    } catch {
-      // Non-fatal if offline or migration has not been run yet
-    }
-  }
+  await syncAppUserRecord(userId);
 
   return userId;
 }

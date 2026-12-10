@@ -1,18 +1,30 @@
 import type { ConfigContext, ExpoConfig } from 'expo/config';
 
+const REQUIRED_PLUGINS = ['expo-asset', 'expo-status-bar'] as const;
+
+function withRequiredPlugins(
+  existingPlugins: NonNullable<ExpoConfig['plugins']>
+): NonNullable<ExpoConfig['plugins']> {
+  const plugins = [...existingPlugins];
+  for (const required of REQUIRED_PLUGINS) {
+    const alreadyPresent = plugins.some((plugin) =>
+      Array.isArray(plugin) ? plugin[0] === required : plugin === required
+    );
+    if (!alreadyPresent) {
+      plugins.push(required);
+    }
+  }
+  return plugins;
+}
+
 export default ({ config }: ConfigContext): ExpoConfig => {
   const existingPlugins = config.plugins ?? [];
-  const hasExpoAsset = existingPlugins.some((plugin) =>
-    Array.isArray(plugin) ? plugin[0] === 'expo-asset' : plugin === 'expo-asset'
-  );
 
   return {
     ...config,
     name: config.name ?? 'MusicPlayer',
     slug: config.slug ?? 'MusicPlayer',
-    plugins: hasExpoAsset
-      ? existingPlugins
-      : [...existingPlugins, 'expo-asset'],
+    plugins: withRequiredPlugins(existingPlugins),
     extra: {
       ...config.extra,
       jamendoClientId:

@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter } from 'expo-router';
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Pressable,
   ScrollView,
@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { AccountModal } from '@/components/apple-music/account-modal';
 import { Artwork } from '@/components/apple-music/artwork';
 import {
   AppleColors,
@@ -23,11 +24,22 @@ import {
   TOP_PICKS_IDS,
 } from '@/data/mock-spotify';
 import { useAudioPlayer } from '@/hooks/useAudioPlayer';
+import { useAuthStore } from '@/store/authStore';
 
 export default function AppleMusicHomeScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const { openNowPlaying, selectTrack } = useAudioPlayer();
+  const { selectTrack } = useAudioPlayer();
+  const user = useAuthStore((s) => s.user);
+  const [accountOpen, setAccountOpen] = useState(false);
+
+  const userInitial = (
+    user?.fullName?.trim() ||
+    user?.email?.trim() ||
+    'A'
+  )
+    .charAt(0)
+    .toUpperCase();
 
   const openCollection = (collectionId: string) => {
     router.push({
@@ -55,12 +67,12 @@ export default function AppleMusicHomeScreen() {
         <View style={styles.headerRow}>
           <Text style={styles.largeTitle}>Home</Text>
           <Pressable
-            onPress={openNowPlaying}
+            onPress={() => setAccountOpen(true)}
             style={({ pressed }) => [styles.avatarBtn, pressed && styles.pressedFade]}>
             <LinearGradient
               colors={[AppleColors.accentBright, '#9E0B22']}
               style={styles.avatarCircle}>
-              <Text style={styles.avatarInitial}>A</Text>
+              <Text style={styles.avatarInitial}>{userInitial}</Text>
             </LinearGradient>
           </Pressable>
         </View>
@@ -196,6 +208,10 @@ export default function AppleMusicHomeScreen() {
           </View>
         ))}
       </ScrollView>
+      <AccountModal
+        visible={accountOpen}
+        onClose={() => setAccountOpen(false)}
+      />
     </View>
   );
 }

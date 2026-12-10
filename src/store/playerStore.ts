@@ -18,6 +18,7 @@ import {
   ensureUserId,
   fetchSongPlaybackUrl,
   fetchStoredUserSongs,
+  syncAppUserRecord,
   upsertStoredUserSong,
 } from '@/services/userLibraryService';
 
@@ -51,6 +52,7 @@ export interface PlayerState {
   isNowPlayingOpen: boolean;
   error: string | null;
   initialize: () => Promise<void>;
+  syncUserIdentity: (authUserId: string | null) => Promise<void>;
   refreshSavedSongs: () => Promise<void>;
   playStoredLibrarySong: (
     track: SpotifyTrack,
@@ -340,13 +342,26 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     }
   };
 
-  const loadUserLibrary = async (force = false) => {
+  const loadUserLibrary = async (
+    force = false,
+    explicitAuthUserId?: string | null
+  ) => {
     if (isLibraryInitialized && !force) return;
     isLibraryInitialized = true;
     set({ isLoadingLibrary: true });
 
     try {
-      const uid = get().userId ?? (await ensureUserId());
+      let uid: string;
+      if (explicitAuthUserId !== undefined) {
+        if (explicitAuthUserId) {
+          uid = explicitAuthUserId;
+          await syncAppUserRecord(uid);
+        } else {
+          uid = await ensureUserId();
+        }
+      } else {
+        uid = get().userId ?? (await ensureUserId());
+      }
       set({ userId: uid });
 
       const songs = await fetchStoredUserSongs(uid);
@@ -427,6 +442,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     error: null,
 
     initialize: ensureInitialized,
+
+    syncUserIdentity: async (authUserId) => {
+      await loadUserLibrary(true, authUserId);
+    },
 
     refreshSavedSongs: async () => {
       await loadUserLibrary(true);
