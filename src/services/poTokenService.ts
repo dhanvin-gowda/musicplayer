@@ -4,6 +4,7 @@ import { createColdStartToken } from 'bgutils-js/webpo';
 import Constants from 'expo-constants';
 import type Innertube from 'youtubei.js';
 
+import { fetchWithTimeout, withTimeout } from '@/services/asyncHelpers';
 import { poTokenBridge } from '@/services/poTokenBridge';
 import {
   fetchExternalPoToken,
@@ -13,6 +14,10 @@ import {
   type PoTokenProvider,
   type PoTokenResult,
 } from '@/services/poTokenShared';
+
+const POT_NETWORK_TIMEOUT_MS = 6000;
+const boundedFetch = (input: RequestInfo | URL, init?: RequestInit) =>
+  fetchWithTimeout(input, init, POT_NETWORK_TIMEOUT_MS);
 
 interface NativeMinterState {
   visitorData: string;
@@ -51,7 +56,7 @@ async function resolveNativeVisitorData(yt: Innertube): Promise<string> {
   }
 
   try {
-    const res = await fetch(
+    const res = await boundedFetch(
       `https://www.youtube.com/youtubei/v1/visitor_id?key=${encodeURIComponent(yt.session.api_key)}`,
       {
         method: 'POST',
@@ -74,7 +79,7 @@ async function resolveNativeVisitorData(yt: Innertube): Promise<string> {
   }
 
   try {
-    await yt.getBasicInfo('dQw4w9WgXcQ', { client: 'WEB' });
+    await withTimeout(yt.getBasicInfo('dQw4w9WgXcQ', { client: 'WEB' }), POT_NETWORK_TIMEOUT_MS);
     const fetched = yt.session?.context?.client?.visitorData;
     if (typeof fetched === 'string' && fetched.trim().length > 0) {
       return fetched.trim();
@@ -99,26 +104,31 @@ async function initNativeBotGuardMinter(
     const useYouTubeAPI = false;
 
     try {
-      const waa = await getChallenge({
-        requestKey: YT_WEB_REQUEST_KEY,
-        fetchFunction: fetch,
-        useYouTubeAPI: false,
-      });
-      program = waa.program;
-      globalName = waa.globalName;
-      interpreterJavascript =
-        waa.interpreterJavascript?.privateDoNotAccessOrElseSafeScriptWrappedValue;
+      const waa = await withTimeout(
+        getChallenge({
+          requestKey: YT_WEB_REQUEST_KEY,
+          fetchFunction: boundedFetch,
+          useYouTubeAPI: false,
+        }),
+        POT_NETWORK_TIMEOUT_MS
+      );
+      if (waa) {
+        program = waa.program;
+        globalName = waa.globalName;
+        interpreterJavascript =
+          waa.interpreterJavascript?.privateDoNotAccessOrElseSafeScriptWrappedValue;
 
-      if (
-        !interpreterJavascript &&
-        waa.interpreterUrl?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue
-      ) {
-        const rawUrl =
-          waa.interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
-        const fullUrl = rawUrl.startsWith('http') ? rawUrl : `https:${rawUrl}`;
-        const jsRes = await fetch(fullUrl);
-        if (jsRes.ok) {
-          interpreterJavascript = await jsRes.text();
+        if (
+          !interpreterJavascript &&
+          waa.interpreterUrl?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue
+        ) {
+          const rawUrl =
+            waa.interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
+          const fullUrl = rawUrl.startsWith('http') ? rawUrl : `https:${rawUrl}`;
+          const jsRes = await boundedFetch(fullUrl);
+          if (jsRes.ok) {
+            interpreterJavascript = await jsRes.text();
+          }
         }
       }
     } catch {
@@ -127,10 +137,11 @@ async function initNativeBotGuardMinter(
 
     if (!program || !globalName || !interpreterJavascript) {
       try {
-        const challengeRes = await yt.getAttestationChallenge(
-          'ENGAGEMENT_TYPE_UNBOUND'
+        const challengeRes = await withTimeout(
+          yt.getAttestationChallenge('ENGAGEMENT_TYPE_UNBOUND'),
+          POT_NETWORK_TIMEOUT_MS
         );
-        const bg = challengeRes.bg_challenge;
+        const bg = challengeRes?.bg_challenge;
         if (bg?.program && bg?.global_name) {
           program = bg.program;
           globalName = bg.global_name;
@@ -142,7 +153,7 @@ async function initNativeBotGuardMinter(
             const fullUrl = scriptUrl.startsWith('http')
               ? scriptUrl
               : `https:${scriptUrl}`;
-            const jsRes = await fetch(fullUrl);
+            const jsRes = await boundedFetch(fullUrl);
             if (jsRes.ok) {
               interpreterJavascript = await jsRes.text();
             }
@@ -164,7 +175,7 @@ async function initNativeBotGuardMinter(
     });
     if (!botguardResponse) return null;
 
-    const integrityRes = await fetch(
+    const integrityRes = await boundedFetch(
       buildURL('GenerateIT', useYouTubeAPI),
       {
         method: 'POST',

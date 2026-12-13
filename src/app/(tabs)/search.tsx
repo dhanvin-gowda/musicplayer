@@ -11,6 +11,8 @@ import {
   Text,
   TextInput,
   View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -26,12 +28,24 @@ import {
 } from '@/data/mock-spotify';
 import { useAudioPlayer } from '@/hooks/useAudioPlayer';
 import {
-  searchSuggestions,
-  type SearchMode,
+  searchPage,
+  searchTypeahead,
+  type SearchFilter,
   type SearchSuggestionItem,
   type SearchSuggestionResponse,
 } from '@/services/search-service';
 import { searchPlayableJamendoRanked } from '@/services/streamService';
+
+const TYPEAHEAD_DEBOUNCE_MS = 160;
+const SEARCH_PAGE_DEBOUNCE_MS = 300;
+
+const SEARCH_FILTERS: { id: SearchFilter; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'songs', label: 'Songs' },
+  { id: 'albums', label: 'Albums' },
+  { id: 'artists', label: 'Artists' },
+  { id: 'playlists', label: 'Playlists' },
+];
 
 const INITIAL_RECENTS: SearchSuggestionItem[] = [
   {
@@ -67,92 +81,155 @@ export default function AppleMusicSearchScreen() {
 
   const [isSearchActive, setIsSearchActive] = useState(false);
   const [query, setQuery] = useState('');
-  const [searchMode, setSearchMode] = useState<SearchMode>('suggest');
+  const [activeFilter, setActiveFilter] = useState<SearchFilter>('all');
+  const [immediateTriggerSeq, setImmediateTriggerSeq] = useState(0);
+
+  const [typeaheadChips, setTypeaheadChips] = useState<string[]>([]);
+  const [typeaheadItems, setTypeaheadItems] = useState<SearchSuggestionItem[]>([]);
+
   const [isLoading, setIsLoading] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [results, setResults] = useState<SearchSuggestionResponse>({
     querySuggestions: [],
     items: [],
     similarItems: [],
+    filter: 'all',
+    hasMore: false,
+    continuationToken: null,
     source: 'local',
   });
   const [recentSearches, setRecentSearches] =
     useState<SearchSuggestionItem[]>(INITIAL_RECENTS);
 
+  const typeaheadSeqRef = useRef(0);
+  const searchPageSeqRef = useRef(0);
+  const loadingMoreRef = useRef(false);
+
   const trimmed = query.trim();
 
+  // 160ms Typeahead effect: autocomplete chips + directly playable matching cached songs
+  useEffect(() => {
+    if (!trimmed) {
+      setTypeaheadChips([]);
+      setTypeaheadItems([]);
+      return;
+    }
+
+    const seq = ++typeaheadSeqRef.current;
+    const controller = new AbortController();
+
+    const timer = setTimeout(async () => {
+      try {
+        const res = await searchTypeahead(trimmed, controller.signal);
+        if (controller.signal.aborted || seq !== typeaheadSeqRef.current) return;
+
+        setTypeaheadChips(res.querySuggestions ?? []);
+        setTypeaheadItems((res.items ?? []).filter((item) => Boolean(item.track)).slice(0, 4));
+      } catch {
+        // Ignore aborted or failed typeahead calls
+      }
+    }, TYPEAHEAD_DEBOUNCE_MS);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [trimmed]);
+
+  // 300ms Full Search Page effect (0ms when submitted or filter changed): cached per query + filter
   useEffect(() => {
     if (!trimmed) {
       setResults({
         querySuggestions: [],
         items: [],
         similarItems: [],
+        filter: activeFilter,
+        hasMore: false,
+        continuationToken: null,
         source: 'local',
       });
       setIsLoading(false);
+      setIsLoadingMore(false);
+      loadingMoreRef.current = false;
       return;
     }
 
+    const seq = ++searchPageSeqRef.current;
     const controller = new AbortController();
     setIsLoading(true);
+    setIsLoadingMore(false);
+    loadingMoreRef.current = false;
 
-    // Auto-search full ranked + similar results once user types >= 2 characters
-    const effectiveMode: SearchMode =
-      searchMode === 'search' || trimmed.length >= 2 ? 'search' : 'suggest';
-    const delay = searchMode === 'search' ? 0 : 380;
+    const delay = immediateTriggerSeq > 0 ? 0 : SEARCH_PAGE_DEBOUNCE_MS;
 
     const timer = setTimeout(async () => {
-      const response = await searchSuggestions(
-        trimmed,
-        controller.signal,
-        effectiveMode
-      );
+      try {
+        const response = await searchPage(
+          trimmed,
+          activeFilter,
+          controller.signal
+        );
 
-      if (controller.signal.aborted) return;
-
-      // Seamless Jamendo fallback if InnerTube returns no live results
-      if (response.source === 'local' && response.items.length === 0) {
-        try {
-          const { directTracks, similarTracks } =
-            await searchPlayableJamendoRanked(trimmed, controller.signal);
-          if (!controller.signal.aborted && directTracks.length > 0) {
-            const directItems: SearchSuggestionItem[] = directTracks.map(
-              (track) => ({
-                id: track.id,
-                kind: 'song',
-                title: track.title,
-                subtitle: `Song • ${track.artist}`,
-                cover: track.cover,
-                track,
-              })
-            );
-            const similarItems: SearchSuggestionItem[] = similarTracks.map(
-              (track) => ({
-                id: `sim-${track.id}`,
-                kind: 'song',
-                title: track.title,
-                subtitle: `Similar • ${track.artist}`,
-                cover: track.cover,
-                track,
-              })
-            );
-            setResults({
-              querySuggestions: [],
-              topResult: directItems[0],
-              items: directItems,
-              similarItems,
-              source: 'innertube',
-            });
-            setIsLoading(false);
-            return;
-          }
-        } catch {
-          // Keep local response
+        if (controller.signal.aborted || seq !== searchPageSeqRef.current) {
+          return;
         }
-      }
 
-      if (!controller.signal.aborted) {
-        setResults(response);
-        setIsLoading(false);
+        // Seamless Jamendo fallback if InnerTube returns no live results
+        if (response.source === 'local' && response.items.length === 0) {
+          try {
+            const { directTracks, similarTracks } =
+              await searchPlayableJamendoRanked(trimmed, controller.signal);
+            if (
+              !controller.signal.aborted &&
+              seq === searchPageSeqRef.current &&
+              directTracks.length > 0
+            ) {
+              const directItems: SearchSuggestionItem[] = directTracks.map(
+                (track) => ({
+                  id: track.id,
+                  kind: 'song',
+                  title: track.title,
+                  subtitle: `Song • ${track.artist}`,
+                  cover: track.cover,
+                  track,
+                })
+              );
+              const similarItems: SearchSuggestionItem[] = similarTracks.map(
+                (track) => ({
+                  id: `sim-${track.id}`,
+                  kind: 'song',
+                  title: track.title,
+                  subtitle: `Similar • ${track.artist}`,
+                  cover: track.cover,
+                  track,
+                })
+              );
+              setResults({
+                querySuggestions: [],
+                topResult: directItems[0],
+                items: directItems,
+                similarItems,
+                filter: activeFilter,
+                hasMore: false,
+                continuationToken: null,
+                source: 'innertube',
+              });
+              setIsLoading(false);
+              return;
+            }
+          } catch {
+            // Keep local response
+          }
+        }
+
+        if (!controller.signal.aborted && seq === searchPageSeqRef.current) {
+          setResults(response);
+          setIsLoading(false);
+        }
+      } catch {
+        if (!controller.signal.aborted && seq === searchPageSeqRef.current) {
+          setIsLoading(false);
+        }
       }
     }, delay);
 
@@ -160,7 +237,69 @@ export default function AppleMusicSearchScreen() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [trimmed, searchMode]);
+  }, [trimmed, activeFilter, immediateTriggerSeq]);
+
+  const loadMoreResults = async () => {
+    const token = results.continuationToken;
+    if (!token || !results.hasMore || loadingMoreRef.current || isLoading) {
+      return;
+    }
+
+    const activeSeq = searchPageSeqRef.current;
+    loadingMoreRef.current = true;
+    setIsLoadingMore(true);
+
+    try {
+      const nextPage = await searchPage(trimmed, activeFilter, undefined, token);
+      if (activeSeq !== searchPageSeqRef.current) return;
+
+      setResults((prev) => {
+        const seen = new Set(prev.items.map((i) => i.id));
+        const appended = nextPage.items.filter((item) => {
+          if (seen.has(item.id)) return false;
+          seen.add(item.id);
+          return true;
+        });
+
+        return {
+          ...prev,
+          items: [...prev.items, ...appended],
+          continuationToken: nextPage.continuationToken ?? null,
+          hasMore: Boolean(nextPage.hasMore && nextPage.continuationToken),
+        };
+      });
+    } finally {
+      if (activeSeq === searchPageSeqRef.current) {
+        loadingMoreRef.current = false;
+        setIsLoadingMore(false);
+      }
+    }
+  };
+
+  const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { layoutMeasurement, contentOffset, contentSize } = event.nativeEvent;
+    const distanceFromBottom =
+      contentSize.height - (contentOffset.y + layoutMeasurement.height);
+
+    if (distanceFromBottom < 320 && results.hasMore && !loadingMoreRef.current) {
+      void loadMoreResults();
+    }
+  };
+
+  const mergedChips = useMemo(() => {
+    if (typeaheadChips.length > 0) return typeaheadChips;
+    return results.querySuggestions;
+  }, [typeaheadChips, results.querySuggestions]);
+
+  const quickDropdownSongs = useMemo(() => {
+    if (typeaheadItems.length === 0) return [];
+    const pageIds = new Set(results.items.slice(0, 6).map((i) => i.id));
+    // Show matching playable dropdown songs while page loads or if distinct from top rows
+    if (isLoading || results.items.length === 0) {
+      return typeaheadItems;
+    }
+    return typeaheadItems.filter((item) => !pageIds.has(item.id));
+  }, [typeaheadItems, results.items, isLoading]);
 
   const topResult = results.topResult ?? results.items[0];
 
@@ -172,7 +311,7 @@ export default function AppleMusicSearchScreen() {
   const similarMatches = results.similarItems ?? [];
 
   const handleQueryChange = (text: string) => {
-    setSearchMode('suggest');
+    setImmediateTriggerSeq(0);
     setQuery(text);
   };
 
@@ -180,17 +319,23 @@ export default function AppleMusicSearchScreen() {
     if (typeof text === 'string') {
       setQuery(text);
     }
-    setSearchMode('search');
+    setImmediateTriggerSeq((prev) => prev + 1);
     Keyboard.dismiss();
+  };
+
+  const handleSelectFilter = (nextFilter: SearchFilter) => {
+    if (nextFilter === activeFilter) return;
+    setActiveFilter(nextFilter);
+    setImmediateTriggerSeq((prev) => prev + 1);
   };
 
   const enterSearchMode = (initialText?: string) => {
     setIsSearchActive(true);
     if (typeof initialText === 'string') {
-      setSearchMode('search');
       setQuery(initialText);
+      setImmediateTriggerSeq((prev) => prev + 1);
     } else {
-      setSearchMode('suggest');
+      setImmediateTriggerSeq(0);
     }
     setTimeout(() => {
       inputRef.current?.focus();
@@ -200,7 +345,8 @@ export default function AppleMusicSearchScreen() {
   const exitSearchMode = () => {
     Keyboard.dismiss();
     setQuery('');
-    setSearchMode('suggest');
+    setActiveFilter('all');
+    setImmediateTriggerSeq(0);
     setIsSearchActive(false);
   };
 
@@ -228,7 +374,7 @@ export default function AppleMusicSearchScreen() {
 
       selectTrack(
         item.track,
-        topResult ? `Similar to ${topResult.title}` : 'Search',
+        topResult ? `Search • ${topResult.title}` : 'Search',
         combinedQueue.length > 0 ? combinedQueue : [item.track]
       );
       return;
@@ -252,14 +398,14 @@ export default function AppleMusicSearchScreen() {
 
   const renderSuggestionRow = (
     item: SearchSuggestionItem,
-    options?: { isRecent?: boolean }
+    options?: { isRecent?: boolean; keyPrefix?: string }
   ) => {
     const isArtist = item.kind === 'artist';
     const isActiveTrack = Boolean(item.track && currentTrack.id === item.track.id);
 
     return (
       <Pressable
-        key={`${options?.isRecent ? 'recent-' : ''}${item.id}`}
+        key={`${options?.keyPrefix ?? (options?.isRecent ? 'recent-' : '')}${item.id}`}
         onPress={() => handleSelectItem(item)}
         style={({ pressed }) => [
           styles.suggestionRow,
@@ -383,13 +529,44 @@ export default function AppleMusicSearchScreen() {
               <Text style={styles.cancelText}>Cancel</Text>
             </Pressable>
           </View>
+
+          {trimmed.length > 0 ? (
+            <ScrollView
+              horizontal
+              keyboardShouldPersistTaps="handled"
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.filterRow}>
+              {SEARCH_FILTERS.map((filterItem) => {
+                const selected = activeFilter === filterItem.id;
+                return (
+                  <Pressable
+                    key={filterItem.id}
+                    onPress={() => handleSelectFilter(filterItem.id)}
+                    style={[
+                      styles.filterPill,
+                      selected && styles.filterPillActive,
+                    ]}>
+                    <Text
+                      style={[
+                        styles.filterPillText,
+                        selected && styles.filterPillTextActive,
+                      ]}>
+                      {filterItem.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          ) : null}
         </View>
 
         <ScrollView
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
+          onScroll={handleScroll}
+          scrollEventThrottle={180}
           contentContainerStyle={{
-            paddingBottom: BOTTOM_OVERLAY_HEIGHT + insets.bottom + 20,
+            paddingBottom: BOTTOM_OVERLAY_HEIGHT + insets.bottom + 24,
           }}>
           {trimmed.length === 0 ? (
             <View style={styles.recentWrap}>
@@ -416,14 +593,14 @@ export default function AppleMusicSearchScreen() {
             </View>
           ) : (
             <View style={styles.resultsWrap}>
-              {/* Compact Query Autocomplete Chips */}
-              {results.querySuggestions.length > 0 ? (
+              {/* 160ms Typeahead Query Chips */}
+              {mergedChips.length > 0 ? (
                 <ScrollView
                   horizontal
                   keyboardShouldPersistTaps="handled"
                   showsHorizontalScrollIndicator={false}
                   contentContainerStyle={styles.queryChipsRow}>
-                  {results.querySuggestions.map((suggestion) => (
+                  {mergedChips.map((suggestion) => (
                     <Pressable
                       key={suggestion}
                       onPress={() => triggerFullSearch(suggestion)}
@@ -442,6 +619,18 @@ export default function AppleMusicSearchScreen() {
                     </Pressable>
                   ))}
                 </ScrollView>
+              ) : null}
+
+              {/* Instant Playable Songs from Typeahead + Cached Search Results */}
+              {quickDropdownSongs.length > 0 ? (
+                <View style={styles.sectionContainer}>
+                  <Text style={styles.resultSectionTitle}>Quick Play</Text>
+                  <View style={styles.entityList}>
+                    {quickDropdownSongs.map((item) =>
+                      renderSuggestionRow(item, { keyPrefix: 'quick-' })
+                    )}
+                  </View>
+                </View>
               ) : null}
 
               {/* #1 Top Result Card */}
@@ -469,8 +658,8 @@ export default function AppleMusicSearchScreen() {
                         style={[
                           styles.topResultTitle,
                           topResult.track &&
-                          currentTrack.id === topResult.track.id &&
-                          styles.suggestionTitleActive,
+                            currentTrack.id === topResult.track.id &&
+                            styles.suggestionTitleActive,
                         ]}>
                         {topResult.title}
                       </Text>
@@ -479,75 +668,78 @@ export default function AppleMusicSearchScreen() {
                       </Text>
                     </View>
                     {topResult.track ? (
-                        <View style={styles.topResultActions}>
-                          <Pressable
-                            hitSlop={8}
-                            onPress={(e) => {
-                              e.stopPropagation();
-                              if (topResult.track) {
-                                void toggleSaveTrack(topResult.track);
-                              }
-                            }}
-                            style={styles.topResultStarBtn}>
-                            <Ionicons
-                              name={
-                                isTrackLiked(topResult.track.id)
-                                  ? 'star'
-                                  : 'star-outline'
-                              }
-                              size={19}
-                              color={
-                                isTrackLiked(topResult.track.id)
-                                  ? AppleColors.accentBright
-                                  : AppleColors.textSecondary
-                              }
-                            />
-                          </Pressable>
-                          <View style={styles.topResultPlayBtn}>
-                            <Ionicons
-                              name={
-                                currentTrack.id === topResult.track.id && isPlaying
-                                  ? 'pause'
-                                  : 'play'
-                              }
-                              size={18}
-                              color="#FFFFFF"
-                              style={
-                                !(currentTrack.id === topResult.track.id && isPlaying)
-                                  ? { marginLeft: 2 }
-                                  : undefined
-                              }
-                            />
-                          </View>
+                      <View style={styles.topResultActions}>
+                        <Pressable
+                          hitSlop={8}
+                          onPress={(e) => {
+                            e.stopPropagation();
+                            if (topResult.track) {
+                              void toggleSaveTrack(topResult.track);
+                            }
+                          }}
+                          style={styles.topResultStarBtn}>
+                          <Ionicons
+                            name={
+                              isTrackLiked(topResult.track.id)
+                                ? 'star'
+                                : 'star-outline'
+                            }
+                            size={19}
+                            color={
+                              isTrackLiked(topResult.track.id)
+                                ? AppleColors.accentBright
+                                : AppleColors.textSecondary
+                            }
+                          />
+                        </Pressable>
+                        <View style={styles.topResultPlayBtn}>
+                          <Ionicons
+                            name={
+                              currentTrack.id === topResult.track.id && isPlaying
+                                ? 'pause'
+                                : 'play'
+                            }
+                            size={18}
+                            color="#FFFFFF"
+                            style={
+                              !(currentTrack.id === topResult.track.id && isPlaying)
+                                ? { marginLeft: 2 }
+                                : undefined
+                            }
+                          />
                         </View>
-                        ) : (
-                        <Ionicons
-                          name="chevron-forward"
-                          size={20}
-                          color={AppleColors.textSecondary}
-                        />
+                      </View>
+                    ) : (
+                      <Ionicons
+                        name="chevron-forward"
+                        size={20}
+                        color={AppleColors.textSecondary}
+                      />
                     )}
-                      </Pressable>
+                  </Pressable>
                 </View>
               ) : null}
 
-              {/* Top Matches (Closest Query Similarity) */}
+              {/* Provider-Ordered Matches */}
               {directMatches.length > 0 ? (
                 <View style={styles.sectionContainer}>
-                  <Text style={styles.resultSectionTitle}>Top Matches</Text>
+                  <Text style={styles.resultSectionTitle}>
+                    {activeFilter === 'all'
+                      ? 'Results'
+                      : SEARCH_FILTERS.find((f) => f.id === activeFilter)?.label ??
+                        'Results'}
+                  </Text>
                   <View style={styles.entityList}>
                     {directMatches.map((item) => renderSuggestionRow(item))}
                   </View>
                 </View>
               ) : null}
 
-              {/* Similar Music Cascade */}
+              {/* Similar Fallback */}
               {similarMatches.length > 0 ? (
                 <View style={styles.sectionContainer}>
                   <View style={styles.similarHeaderRow}>
-                    <Text
-                      numberOfLines={1}
-                      style={styles.resultSectionTitle}>
+                    <Text numberOfLines={1} style={styles.resultSectionTitle}>
                       {topResult
                         ? `Similar to ${topResult.title}`
                         : 'Similar Music'}
@@ -564,7 +756,20 @@ export default function AppleMusicSearchScreen() {
                 </View>
               ) : null}
 
-              {!topResult && directMatches.length === 0 && !isLoading ? (
+              {isLoadingMore ? (
+                <View style={styles.loadMoreRow}>
+                  <ActivityIndicator
+                    size="small"
+                    color={AppleColors.accentBright}
+                  />
+                  <Text style={styles.loadMoreText}>Loading more results...</Text>
+                </View>
+              ) : null}
+
+              {!topResult &&
+              directMatches.length === 0 &&
+              quickDropdownSongs.length === 0 &&
+              !isLoading ? (
                 <View style={styles.emptyState}>
                   <Text style={styles.emptyTitle}>No Results</Text>
                   <Text style={styles.emptySubtitle}>
@@ -713,9 +918,10 @@ const styles = StyleSheet.create({
   },
   activeHeader: {
     paddingHorizontal: 16,
-    paddingBottom: 12,
+    paddingBottom: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: AppleColors.separator,
+    gap: 10,
   },
   searchBarRow: {
     flexDirection: 'row',
@@ -745,6 +951,31 @@ const styles = StyleSheet.create({
     color: AppleColors.accentBright,
     fontSize: 16,
     fontWeight: '500',
+  },
+  filterRow: {
+    gap: 8,
+    paddingRight: 8,
+  },
+  filterPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: AppleColors.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: AppleColors.borderSubtle,
+  },
+  filterPillActive: {
+    backgroundColor: AppleColors.accentBright,
+    borderColor: AppleColors.accentBright,
+  },
+  filterPillText: {
+    color: AppleColors.textSecondary,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  filterPillTextActive: {
+    color: '#FFFFFF',
+    fontWeight: '700',
   },
   recentWrap: {
     paddingTop: 14,
@@ -917,6 +1148,18 @@ const styles = StyleSheet.create({
   },
   trailingBtn: {
     padding: 4,
+  },
+  loadMoreRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 14,
+  },
+  loadMoreText: {
+    color: AppleColors.textSecondary,
+    fontSize: 13,
+    fontWeight: '500',
   },
   emptyState: {
     alignItems: 'center',

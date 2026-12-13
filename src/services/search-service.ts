@@ -3,14 +3,23 @@ import type Innertube from 'youtubei.js';
 
 import {
   buildLocalSuggestions,
-  parseInnerTubeMusicSearch,
-  parseInnerTubeSuggestions,
+  type SearchFilter,
   type SearchSuggestionResponse,
 } from '@/services/innertube-parser';
+import { InnerTubeSearchEngine } from '@/services/innertube-search-shared';
 import { getNativePoTokenProvider } from '@/services/poTokenService';
 import { isBotBlockedError } from '@/services/poTokenShared';
+import {
+  getCachedSearchPage,
+  getCachedTypeahead,
+  mergeTypeaheadWithSearchRows,
+  runSharedInFlightSearch,
+  setCachedSearchPage,
+  setCachedTypeahead,
+} from '@/services/search-cache-shared';
 
 export type {
+  SearchFilter,
   SearchSuggestionItem,
   SearchSuggestionResponse,
   SuggestionKind,
@@ -18,9 +27,7 @@ export type {
 
 export type SearchMode = 'suggest' | 'search';
 
-const CACHE_LIMIT = 60;
-const searchCache = new Map<string, SearchSuggestionResponse>();
-
+const searchEngine = new InnerTubeSearchEngine();
 let nativeInnertubePromise: Promise<Innertube> | null = null;
 
 async function getNativeInnertube(): Promise<Innertube> {
@@ -45,6 +52,16 @@ async function getNativeInnertube(): Promise<Innertube> {
   return nativeInnertubePromise;
 }
 
+export function warmSearchEngine(): void {
+  if (Platform.OS === 'web') {
+    if (typeof window !== 'undefined') {
+      void fetch('/api/innertube?warm=1').catch(() => {});
+    }
+    return;
+  }
+  void getNativeInnertube().catch(() => {});
+}
+
 const nativeSearchPoProvider = getNativePoTokenProvider(getNativeInnertube);
 
 async function applyNativeSearchPo(
@@ -62,128 +79,177 @@ async function applyNativeSearchPo(
   return true;
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
-    ]);
-  } catch {
-    return null;
-  }
-}
-
-async function runEnrichedNativeSearch(
-  yt: Innertube,
-  trimmed: string,
-  mode: SearchMode,
+async function runNativeWithPoRetry(
+  executor: (yt: Innertube) => Promise<SearchSuggestionResponse>,
   signal?: AbortSignal
 ): Promise<SearchSuggestionResponse> {
-  if (mode === 'suggest') {
-    const sections = await yt.music.getSearchSuggestions(trimmed);
-    return parseInnerTubeSuggestions(trimmed, sections);
-  }
-
-  const [allRes, songRes, suggestRes] = await Promise.all([
-    yt.music.search(trimmed),
-    yt.music.search(trimmed, { type: 'song' }).catch(() => null),
-    yt.music.getSearchSuggestions(trimmed).catch(() => null),
-  ]);
-
+  const yt = await getNativeInnertube();
   if (signal?.aborted) {
-    return buildLocalSuggestions(trimmed);
+    throw new DOMException('Aborted', 'AbortError');
   }
 
-  const querySuggestions = suggestRes
-    ? parseInnerTubeSuggestions(trimmed, suggestRes).querySuggestions
-    : undefined;
-
-  const initialParsed = parseInnerTubeMusicSearch(trimmed, allRes, {
-    songSearch: songRes,
-    querySuggestions,
-  });
-
-  const topSongVideoId = initialParsed.items.find(
-    (item) => item.kind === 'song' && item.track?.youtubeVideoId
-  )?.track?.youtubeVideoId;
-
-  if (!topSongVideoId || signal?.aborted) {
-    return initialParsed;
+  try {
+    const res = await executor(yt);
+    if (
+      res.querySuggestions.length === 0 &&
+      res.items.length === 0 &&
+      !signal?.aborted
+    ) {
+      const applied = await applyNativeSearchPo(yt, false);
+      if (applied && !signal?.aborted) {
+        return await executor(yt);
+      }
+    }
+    return res;
+  } catch (err) {
+    if (isBotBlockedError(err) && !signal?.aborted) {
+      const applied = await applyNativeSearchPo(yt, true);
+      if (applied && !signal?.aborted) {
+        return await executor(yt);
+      }
+    }
+    throw err;
   }
-
-  const upNextPanel = await withTimeout(
-    yt.music.getUpNext(topSongVideoId, true),
-    3500
-  );
-
-  if (!upNextPanel || signal?.aborted) {
-    return initialParsed;
-  }
-
-  return parseInnerTubeMusicSearch(trimmed, allRes, {
-    songSearch: songRes,
-    upNext: upNextPanel,
-    querySuggestions,
-  });
 }
 
-export async function searchSuggestions(
+export async function searchTypeahead(
   rawQuery: string,
-  signal?: AbortSignal,
-  mode: SearchMode = 'suggest'
+  signal?: AbortSignal
 ): Promise<SearchSuggestionResponse> {
   const trimmed = rawQuery.trim();
-  const normalizedKey = `${mode}:${trimmed.toLowerCase()}`;
   if (!trimmed) {
     return { querySuggestions: [], items: [], similarItems: [], source: 'local' };
   }
 
-  const cached = searchCache.get(normalizedKey);
+  const cached = getCachedTypeahead(trimmed);
+  if (cached) {
+    return mergeTypeaheadWithSearchRows(trimmed, cached);
+  }
+
+  try {
+    const response = await runSharedInFlightSearch(
+      `suggest:${trimmed.toLowerCase()}`,
+      async () => {
+        if (Platform.OS === 'web') {
+          const res = await fetch(
+            `/api/innertube?q=${encodeURIComponent(trimmed)}&mode=suggest`
+          );
+          if (!res.ok) return buildLocalSuggestions(trimmed);
+          const payload = (await res.json()) as SearchSuggestionResponse;
+          setCachedTypeahead(trimmed, payload);
+          return payload;
+        }
+
+        const payload = await runNativeWithPoRetry(
+          (yt) => searchEngine.runSuggest(yt, trimmed),
+          signal
+        );
+        setCachedTypeahead(trimmed, payload);
+        return payload;
+      },
+      signal
+    );
+
+    if (signal?.aborted) {
+      return buildLocalSuggestions(trimmed);
+    }
+
+    if (response.querySuggestions.length === 0 && response.items.length === 0) {
+      return mergeTypeaheadWithSearchRows(trimmed, buildLocalSuggestions(trimmed));
+    }
+
+    return mergeTypeaheadWithSearchRows(trimmed, response);
+  } catch {
+    return mergeTypeaheadWithSearchRows(trimmed, buildLocalSuggestions(trimmed));
+  }
+}
+
+export async function searchPage(
+  rawQuery: string,
+  filter: SearchFilter = 'all',
+  signal?: AbortSignal,
+  continuationToken?: string
+): Promise<SearchSuggestionResponse> {
+  const trimmed = rawQuery.trim();
+  if (!trimmed && !continuationToken) {
+    return {
+      querySuggestions: [],
+      items: [],
+      similarItems: [],
+      filter,
+      hasMore: false,
+      continuationToken: null,
+      source: 'local',
+    };
+  }
+
+  if (continuationToken) {
+    try {
+      return await runSharedInFlightSearch(
+        `cont:${continuationToken}`,
+        async () => {
+          if (Platform.OS === 'web') {
+            const res = await fetch(
+              `/api/innertube?continuation=${encodeURIComponent(continuationToken)}`
+            );
+            if (!res.ok) {
+              return { querySuggestions: [], items: [], hasMore: false, source: 'innertube' };
+            }
+            return (await res.json()) as SearchSuggestionResponse;
+          }
+
+          const next = await searchEngine.runContinuation(continuationToken);
+          return (
+            next ?? {
+              querySuggestions: [],
+              items: [],
+              hasMore: false,
+              continuationToken: null,
+              source: 'innertube',
+            }
+          );
+        },
+        signal
+      );
+    } catch {
+      return {
+        querySuggestions: [],
+        items: [],
+        hasMore: false,
+        continuationToken: null,
+        source: 'innertube',
+      };
+    }
+  }
+
+  const cached = getCachedSearchPage(trimmed, filter);
   if (cached) {
     return cached;
   }
 
   try {
-    let response: SearchSuggestionResponse;
-
-    if (Platform.OS === 'web') {
-      const endpoint = `/api/innertube?q=${encodeURIComponent(trimmed)}&mode=${mode}`;
-      const res = await fetch(endpoint, { signal });
-      if (!res.ok) {
-        return buildLocalSuggestions(trimmed);
-      }
-      response = (await res.json()) as SearchSuggestionResponse;
-    } else {
-      const yt = await getNativeInnertube();
-      if (signal?.aborted) {
-        return buildLocalSuggestions(trimmed);
-      }
-
-      try {
-        response = await runEnrichedNativeSearch(yt, trimmed, mode, signal);
-        if (
-          response.querySuggestions.length === 0 &&
-          response.items.length === 0 &&
-          !signal?.aborted
-        ) {
-          const applied = await applyNativeSearchPo(yt, false);
-          if (applied && !signal?.aborted) {
-            response = await runEnrichedNativeSearch(yt, trimmed, mode, signal);
-          }
+    const response = await runSharedInFlightSearch(
+      `search:${filter}:${trimmed.toLowerCase()}`,
+      async () => {
+        if (Platform.OS === 'web') {
+          const res = await fetch(
+            `/api/innertube?q=${encodeURIComponent(trimmed)}&mode=search&filter=${filter}`
+          );
+          if (!res.ok) return buildLocalSuggestions(trimmed);
+          const payload = (await res.json()) as SearchSuggestionResponse;
+          setCachedSearchPage(trimmed, filter, payload);
+          return payload;
         }
-      } catch (err) {
-        if (isBotBlockedError(err) && !signal?.aborted) {
-          const applied = await applyNativeSearchPo(yt, true);
-          if (applied && !signal?.aborted) {
-            response = await runEnrichedNativeSearch(yt, trimmed, mode, signal);
-          } else {
-            throw err;
-          }
-        } else {
-          throw err;
-        }
-      }
-    }
+
+        const payload = await runNativeWithPoRetry(
+          (yt) => searchEngine.runSearch(yt, trimmed, filter),
+          signal
+        );
+        setCachedSearchPage(trimmed, filter, payload);
+        return payload;
+      },
+      signal
+    );
 
     if (signal?.aborted) {
       return buildLocalSuggestions(trimmed);
@@ -193,14 +259,20 @@ export async function searchSuggestions(
       return buildLocalSuggestions(trimmed);
     }
 
-    if (searchCache.size >= CACHE_LIMIT) {
-      const oldestKey = searchCache.keys().next().value;
-      if (oldestKey) searchCache.delete(oldestKey);
-    }
-    searchCache.set(normalizedKey, response);
-
     return response;
   } catch {
     return buildLocalSuggestions(trimmed);
   }
+}
+
+export async function searchSuggestions(
+  rawQuery: string,
+  signal?: AbortSignal,
+  mode: SearchMode = 'suggest',
+  filter: SearchFilter = 'all'
+): Promise<SearchSuggestionResponse> {
+  if (mode === 'suggest') {
+    return searchTypeahead(rawQuery, signal);
+  }
+  return searchPage(rawQuery, filter, signal);
 }

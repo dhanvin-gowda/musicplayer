@@ -1,10 +1,12 @@
 import Constants from 'expo-constants';
 
 import type { CoverConfig, SpotifyTrack } from '@/data/mock-spotify';
+import { awaitWithAbort } from '@/services/asyncHelpers';
 import { searchSuggestions } from '@/services/search-service';
 import {
   invalidateYouTubeAudioStream,
   resolveYouTubeAudioStream,
+  warmYouTubeAudioStream,
 } from '@/services/youtubeAudioExtractor';
 
 export interface ResolvedStream {
@@ -60,8 +62,9 @@ const ACCENT_PALETTES: readonly (readonly [string, string, string])[] = [
   ['#0EA5E9', '#082F49', '#0284C7'],
 ];
 
-const CACHE_LIMIT = 80;
+const CACHE_LIMIT = 100;
 const streamCache = new Map<string, ResolvedStream>();
+const inFlightStreamResolutions = new Map<string, Promise<ResolvedStream>>();
 const playableSearchCache = new Map<string, SpotifyTrack[]>();
 const rankedJamendoCache = new Map<string, RankedJamendoSearchResult>();
 
@@ -242,8 +245,13 @@ export function invalidateCachedStream(
   }
 }
 
+function isEphemeralYoutubeUrl(rawUrl?: string): boolean {
+  if (!rawUrl) return false;
+  return rawUrl.includes('googlevideo.com/') || rawUrl.startsWith('/api/');
+}
+
 export function peekCachedStream(track: SpotifyTrack): ResolvedStream | null {
-  if (track.audioUrl) {
+  if (track.audioUrl && !(track.youtubeVideoId && isEphemeralYoutubeUrl(track.audioUrl))) {
     return {
       kind: 'audio',
       streamUrl: track.audioUrl,
@@ -302,6 +310,21 @@ async function resolveFromYoutubeVideoId(
 }
 
 /**
+ * Warms the underlying audio extraction cache for an upcoming queue track in the background.
+ */
+export async function warmTrackStream(
+  track: SpotifyTrack,
+  signal?: AbortSignal
+): Promise<void> {
+  if (track.audioUrl || signal?.aborted) return;
+  if (track.youtubeVideoId) {
+    await warmYouTubeAudioStream(track.youtubeVideoId, signal);
+    return;
+  }
+  await resolveStreamUrl(track, signal).catch(() => {});
+}
+
+/**
  * Resolves a playable full-song audio URL for both Jamendo and YouTube/InnerTube tracks
  * so both can play through expo-audio with lock-screen & background support.
  */
@@ -309,7 +332,7 @@ export async function resolveStreamUrl(
   track: SpotifyTrack,
   signal?: AbortSignal
 ): Promise<ResolvedStream> {
-  if (track.audioUrl) {
+  if (track.audioUrl && !(track.youtubeVideoId && isEphemeralYoutubeUrl(track.audioUrl))) {
     return {
       kind: 'audio',
       streamUrl: track.audioUrl,
@@ -326,90 +349,96 @@ export async function resolveStreamUrl(
     return cached;
   }
 
-  if (track.youtubeVideoId) {
-    const resolvedYt = await resolveFromYoutubeVideoId(
-      track,
-      track.youtubeVideoId,
-      signal
-    );
-    cacheResolvedStream(track.id, resolvedYt);
-    return resolvedYt;
-  }
+  let flightPromise = inFlightStreamResolutions.get(track.id);
+  if (!flightPromise) {
+    const runResolution = async (): Promise<ResolvedStream> => {
+      if (track.youtubeVideoId) {
+        const resolvedYt = await resolveFromYoutubeVideoId(
+          track,
+          track.youtubeVideoId
+        );
+        cacheResolvedStream(track.id, resolvedYt);
+        return resolvedYt;
+      }
 
-  const cleanTitle = normalizeMatchText(track.title) || track.title.trim();
-  const primaryArtist = normalizeMatchText(track.artist.split(',')[0] ?? '');
+      const cleanTitle = normalizeMatchText(track.title) || track.title.trim();
+      const primaryArtist = normalizeMatchText(track.artist.split(',')[0] ?? '');
 
-  // Try resolving the exact song via InnerTube first
-  try {
-    const query = primaryArtist ? `${cleanTitle} ${primaryArtist}` : cleanTitle;
-    const ytRes = await searchSuggestions(query, signal, 'search');
-    const ytMatch = ytRes.items.find((item) => item.track?.youtubeVideoId);
-    if (ytMatch?.track?.youtubeVideoId) {
-      const resolvedYt = await resolveFromYoutubeVideoId(
-        track,
-        ytMatch.track.youtubeVideoId,
-        signal,
-        ytMatch.track.durationSec,
-        ytMatch.track.cover.imageUrl
+      // Try resolving the exact song via InnerTube first
+      try {
+        const query = primaryArtist ? `${cleanTitle} ${primaryArtist}` : cleanTitle;
+        const ytRes = await searchSuggestions(query, undefined, 'search');
+        const ytMatch = ytRes.items.find((item) => item.track?.youtubeVideoId);
+        if (ytMatch?.track?.youtubeVideoId) {
+          const resolvedYt = await resolveFromYoutubeVideoId(
+            track,
+            ytMatch.track.youtubeVideoId,
+            undefined,
+            ytMatch.track.durationSec,
+            ytMatch.track.cover.imageUrl
+          );
+          cacheResolvedStream(track.id, resolvedYt);
+          return resolvedYt;
+        }
+      } catch {
+        // Fall through to strict Jamendo match if InnerTube search fails
+      }
+
+      const clientId = getJamendoClientId();
+      if (!clientId) {
+        throw new Error(`Unable to resolve playback stream for "${track.title}".`);
+      }
+
+      const combinedQuery = primaryArtist ? `${cleanTitle} ${primaryArtist}` : cleanTitle;
+
+      let candidates = await queryJamendoTracks(
+        clientId,
+        { search: combinedQuery },
+        undefined,
+        8
       );
-      cacheResolvedStream(track.id, resolvedYt);
-      return resolvedYt;
-    }
-  } catch {
-    // Fall through to strict Jamendo match if InnerTube search fails
+
+      let match = pickBestMatch(candidates, track);
+
+      if (!match) {
+        candidates = await queryJamendoTracks(
+          clientId,
+          { namesearch: cleanTitle },
+          undefined,
+          8
+        );
+        match = pickBestMatch(candidates, track);
+      }
+
+      if (!match || !match.audio) {
+        throw new Error(
+          `No playable stream found for "${track.title}".`
+        );
+      }
+
+      const resolved: ResolvedStream = {
+        kind: 'audio',
+        streamUrl: match.audio,
+        jamendoId: match.id,
+        title: match.name?.trim() || track.title,
+        artist: match.artist_name?.trim() || track.artist,
+        album: match.album_name?.trim() || track.album,
+        durationSec:
+          match.duration && match.duration > 0 ? Math.round(match.duration) : track.durationSec,
+        artworkUrl: match.album_image || match.image || track.cover.imageUrl,
+      };
+
+      cacheResolvedStream(track.id, resolved);
+      return resolved;
+    };
+
+    flightPromise = runResolution().finally(() => {
+      inFlightStreamResolutions.delete(track.id);
+    });
+    inFlightStreamResolutions.set(track.id, flightPromise);
   }
 
-  const clientId = getJamendoClientId();
-  if (!clientId) {
-    throw new Error(`Unable to resolve playback stream for "${track.title}".`);
-  }
-
-  const combinedQuery = primaryArtist ? `${cleanTitle} ${primaryArtist}` : cleanTitle;
-
-  let candidates = await queryJamendoTracks(
-    clientId,
-    { search: combinedQuery },
-    signal,
-    8
-  );
-
-  let match = pickBestMatch(candidates, track);
-
-  if (!match && !signal?.aborted) {
-    candidates = await queryJamendoTracks(
-      clientId,
-      { namesearch: cleanTitle },
-      signal,
-      8
-    );
-    match = pickBestMatch(candidates, track);
-  }
-
-  if (!match || !match.audio) {
-    throw new Error(
-      `No playable stream found for "${track.title}".`
-    );
-  }
-
-  const resolved: ResolvedStream = {
-    kind: 'audio',
-    streamUrl: match.audio,
-    jamendoId: match.id,
-    title: match.name?.trim() || track.title,
-    artist: match.artist_name?.trim() || track.artist,
-    album: match.album_name?.trim() || track.album,
-    durationSec:
-      match.duration && match.duration > 0 ? Math.round(match.duration) : track.durationSec,
-    artworkUrl: match.album_image || match.image || track.cover.imageUrl,
-  };
-
-  if (streamCache.size >= CACHE_LIMIT) {
-    const oldest = streamCache.keys().next().value;
-    if (oldest) streamCache.delete(oldest);
-  }
-  streamCache.set(track.id, resolved);
-
-  return resolved;
+  return awaitWithAbort(flightPromise, signal);
 }
 
 /**

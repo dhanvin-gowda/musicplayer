@@ -1,17 +1,16 @@
+import { Platform } from 'react-native';
 import { create } from 'zustand';
 
 import { MOCK_TRACKS, type SpotifyTrack } from '@/data/mock-spotify';
 import {
   audioService,
   type AudioStatusSnapshot,
-  type PlaylistAdjacentEntry,
 } from '@/services/audioService';
 import {
   invalidateCachedStream,
-  peekCachedStream,
   resolveEmbeddableVideoFallback,
   resolveStreamUrl,
-  type ResolvedStream,
+  warmTrackStream,
 } from '@/services/streamService';
 import {
   deleteStoredUserSong,
@@ -85,8 +84,26 @@ let isInitialized = false;
 let isLibraryInitialized = false;
 let activeAbortController: AbortController | null = null;
 let activeRequestSeq = 0;
+let preloadedRequestSeq = -1;
+let preloadTimer: ReturnType<typeof setTimeout> | null = null;
 let handledFinish = false;
 let fallbackAttemptedTrackId: string | null = null;
+let desiredPlayIntent: 'playing' | 'paused' | null = null;
+let desiredPlayIntentUntilMs = 0;
+
+const PLAY_INTENT_GRACE_MS = 1800;
+
+function setPlayIntent(intent: 'playing' | 'paused' | null): void {
+  desiredPlayIntent = intent;
+  desiredPlayIntentUntilMs = intent ? Date.now() + PLAY_INTENT_GRACE_MS : 0;
+}
+
+function clearPreloadTimer(): void {
+  if (preloadTimer !== null) {
+    clearTimeout(preloadTimer);
+    preloadTimer = null;
+  }
+}
 
 function isAbortError(err: unknown): boolean {
   return (
@@ -104,75 +121,36 @@ function toLockScreenMetadata(track: SpotifyTrack) {
   };
 }
 
-function toAdjacentEntry(
-  track: SpotifyTrack,
-  resolved: ResolvedStream | null
-): PlaylistAdjacentEntry | null {
-  if (!resolved || resolved.kind !== 'audio') return null;
-  return {
-    trackId: track.id,
-    source: {
-      uri: resolved.streamUrl,
-      headers: resolved.headers,
-      name: track.title,
-    },
-    metadata: toLockScreenMetadata(track),
-  };
-}
-
-function getAdjacentTracks(
+function getNextTrackInQueue(
   queue: SpotifyTrack[],
   currentTrackId: string,
   repeatMode: RepeatMode
-): { prev: SpotifyTrack | null; next: SpotifyTrack | null } {
+): SpotifyTrack | null {
   const list = queue.length > 0 ? queue : MOCK_TRACKS;
   const idx = list.findIndex((t) => t.id === currentTrackId);
-  if (idx === -1) return { prev: null, next: null };
+  if (idx === -1) return null;
 
-  const prev =
-    idx > 0
-      ? list[idx - 1]
-      : repeatMode === 'all' && list.length > 1
-        ? list[list.length - 1]
-        : null;
-  const next =
-    idx < list.length - 1
-      ? list[idx + 1]
-      : repeatMode === 'all' && list.length > 1
-        ? list[0]
-        : null;
-
-  return { prev, next };
+  if (idx < list.length - 1) {
+    return list[idx + 1];
+  }
+  if (repeatMode === 'all' && list.length > 1) {
+    return list[0];
+  }
+  return null;
 }
 
 export const usePlayerStore = create<PlayerState>((set, get) => {
-  const preResolveNextForLockScreen = (
-    currentTrackId: string,
-    requestSeq: number,
-    signal: AbortSignal
-  ) => {
+  const warmNextTrackInQueue = (currentTrackId: string, signal: AbortSignal) => {
     const { queue, repeatMode } = get();
-    const { next } = getAdjacentTracks(queue, currentTrackId, repeatMode);
-    if (!next || next.id === currentTrackId) return;
+    const next = getNextTrackInQueue(queue, currentTrackId, repeatMode);
+    if (!next || next.id === currentTrackId || signal.aborted) return;
 
-    const cached = peekCachedStream(next);
-    if (cached) {
-      const entry = toAdjacentEntry(next, cached);
-      if (entry) audioService.appendNextTrack(entry);
+    // On Web, warm server proxy cache only for direct YouTube tracks;
+    // on Native, warm both YouTube extraction and resolved stream cache.
+    if (Platform.OS === 'web' && !next.youtubeVideoId) {
       return;
     }
-
-    void resolveStreamUrl(next, signal)
-      .then((resolved) => {
-        if (signal.aborted || requestSeq !== activeRequestSeq) return;
-        const entry = toAdjacentEntry(next, resolved);
-        if (entry) {
-          audioService.appendNextTrack(entry);
-        }
-      })
-      .catch(() => {
-        // Ignore background pre-resolve errors
-      });
+    void warmTrackStream(next, signal);
   };
 
   const handleStatusUpdate = (snapshot: AudioStatusSnapshot) => {
@@ -182,6 +160,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     if (state.isResolving) return;
 
     if (snapshot.error) {
+      setPlayIntent(null);
       if (snapshot.error.startsWith('EMBED_DISABLED:')) {
         const readableMsg =
           snapshot.error.split(':').slice(2).join(':') ||
@@ -224,11 +203,6 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
                 });
                 return;
               }
-              set({
-                isResolving: false,
-                hasLoadedStream: true,
-                playbackStatus: 'buffering',
-              });
               await audioService.loadAndPlay(
                 {
                   kind: alt.kind,
@@ -240,6 +214,14 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
                 toLockScreenMetadata(state.currentTrack),
                 get().volume
               );
+              if (controller.signal.aborted || requestSeq !== activeRequestSeq) {
+                return;
+              }
+              set({
+                isResolving: false,
+                hasLoadedStream: true,
+                playbackStatus: 'buffering',
+              });
             })
             .catch(() => {
               if (controller.signal.aborted || requestSeq !== activeRequestSeq) {
@@ -269,22 +251,31 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         fallbackAttemptedTrackId = state.currentTrack.id;
         invalidateCachedStream(state.currentTrack.id, state.currentTrack.youtubeVideoId);
         const videoId = state.currentTrack.youtubeVideoId;
+        const requestSeq = activeRequestSeq;
         set({
-          isResolving: false,
-          hasLoadedStream: true,
+          isResolving: true,
+          hasLoadedStream: false,
+          isPlaying: false,
+          isBuffering: true,
           playbackStatus: 'buffering',
           error: null,
         });
-        void audioService.loadAndPlay(
-          {
-            kind: 'youtube',
-            streamUrl: `https://www.youtube.com/watch?v=${videoId}`,
-            youtubeVideoId: videoId,
-            trackId: state.currentTrack.id,
-          },
-          toLockScreenMetadata(state.currentTrack),
-          get().volume
-        );
+        void audioService
+          .loadAndPlay(
+            {
+              kind: 'youtube',
+              streamUrl: `https://www.youtube.com/watch?v=${videoId}`,
+              youtubeVideoId: videoId,
+              trackId: state.currentTrack.id,
+            },
+            toLockScreenMetadata(state.currentTrack),
+            get().volume
+          )
+          .then(() => {
+            if (requestSeq === activeRequestSeq) {
+              set({ isResolving: false });
+            }
+          });
         return;
       }
 
@@ -301,28 +292,84 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       handledFinish = false;
     }
 
+    const intentActive =
+      desiredPlayIntent !== null && Date.now() < desiredPlayIntentUntilMs;
+
+    let resolvedIsPlaying = snapshot.isPlaying;
+    if (
+      intentActive &&
+      desiredPlayIntent === 'playing' &&
+      !snapshot.isPlaying &&
+      !snapshot.didJustFinish
+    ) {
+      // Preserve optimistic playing state while HTMLAudio / ExoPlayer / YouTube finishes resuming
+      resolvedIsPlaying = true;
+    } else if (
+      intentActive &&
+      desiredPlayIntent === 'paused' &&
+      snapshot.isPlaying
+    ) {
+      resolvedIsPlaying = false;
+    } else if (
+      (desiredPlayIntent === 'playing' && snapshot.isPlaying) ||
+      (desiredPlayIntent === 'paused' && !snapshot.isPlaying) ||
+      !intentActive ||
+      snapshot.didJustFinish
+    ) {
+      setPlayIntent(null);
+    }
+
+    const nextBuffering =
+      intentActive && desiredPlayIntent === 'paused'
+        ? false
+        : snapshot.isBuffering;
+
+    const nextHasLoaded =
+      state.hasLoadedStream || snapshot.isLoaded || resolvedIsPlaying;
     const nextDuration =
       snapshot.duration > 0 ? snapshot.duration : state.duration;
-    const nextStatus: PlaybackStatus = snapshot.isBuffering
+    const nextStatus: PlaybackStatus = nextBuffering
       ? 'buffering'
-      : snapshot.isPlaying
+      : resolvedIsPlaying
         ? 'playing'
-        : state.hasLoadedStream
+        : nextHasLoaded
           ? 'paused'
           : state.playbackStatus;
 
     set({
-      isPlaying: snapshot.isPlaying,
-      isBuffering: snapshot.isBuffering,
+      isPlaying: resolvedIsPlaying,
+      isBuffering: nextBuffering,
+      hasLoadedStream: nextHasLoaded,
       currentTime: snapshot.currentTime,
       duration: nextDuration,
       playbackStatus: nextStatus,
     });
 
+    if (
+      resolvedIsPlaying &&
+      !nextBuffering &&
+      preloadedRequestSeq !== activeRequestSeq &&
+      activeAbortController &&
+      !activeAbortController.signal.aborted
+    ) {
+      preloadedRequestSeq = activeRequestSeq;
+      const scheduledSeq = activeRequestSeq;
+      const trackId = state.currentTrack.id;
+      const signal = activeAbortController.signal;
+      clearPreloadTimer();
+      preloadTimer = setTimeout(() => {
+        preloadTimer = null;
+        if (scheduledSeq === activeRequestSeq && !signal.aborted) {
+          warmNextTrackInQueue(trackId, signal);
+        }
+      }, 1500);
+    }
+
     if (snapshot.didJustFinish && !handledFinish) {
       handledFinish = true;
       const { repeatMode, queue, currentTrack, shuffle } = get();
       if (repeatMode === 'one') {
+        setPlayIntent('playing');
         audioService
           .seek(0)
           .then(() => audioService.resume())
@@ -337,7 +384,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       if (!isLast || repeatMode === 'all' || shuffle) {
         get().skipNext();
       } else {
-        set({ isPlaying: false, playbackStatus: 'paused' });
+        setPlayIntent(null);
+        set({ isPlaying: false, isBuffering: false, playbackStatus: 'paused' });
       }
     }
   };
@@ -384,40 +432,19 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     void loadUserLibrary();
     if (isInitialized) return;
     isInitialized = true;
-    await audioService.initialize({
-      onStatusUpdate: handleStatusUpdate,
-      onNextTrack: () => get().skipNext(),
-      onPreviousTrack: () => get().skipPrevious(),
-      onPlaylistTrackChanged: (trackId) => {
-        const state = get();
-        const list = state.queue.length > 0 ? state.queue : MOCK_TRACKS;
-        const nextTrack = list.find((t) => t.id === trackId);
-        if (!nextTrack || nextTrack.id === state.currentTrack.id) return;
-
-        handledFinish = false;
-        fallbackAttemptedTrackId = null;
-        const requestSeq = ++activeRequestSeq;
-        if (activeAbortController) {
-          activeAbortController.abort();
-        }
-        const controller = new AbortController();
-        activeAbortController = controller;
-
-        set({
-          currentTrack: nextTrack,
-          duration: nextTrack.durationSec,
-          currentTime: 0,
-          isResolving: false,
-          isBuffering: false,
-          isPlaying: true,
-          hasLoadedStream: true,
-          playbackStatus: 'playing',
-          error: null,
-        });
-
-        preResolveNextForLockScreen(nextTrack.id, requestSeq, controller.signal);
-      },
-    });
+    try {
+      await audioService.initialize({
+        onStatusUpdate: handleStatusUpdate,
+        onPlayRequested: () => get().resume(),
+        onPauseRequested: () => get().pause(),
+        onNextTrack: () => get().skipNext(),
+        onPreviousTrack: () => get().skipPrevious(),
+        onSeekTo: (seconds) => void get().seek(seconds),
+      });
+    } catch (err) {
+      isInitialized = false;
+      throw err;
+    }
   };
 
   return {
@@ -452,6 +479,19 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     },
 
     playStoredLibrarySong: async (track, nextQueue) => {
+      const queueToUse =
+        nextQueue && nextQueue.length > 0
+          ? nextQueue
+          : get().savedSongs.length > 0
+            ? get().savedSongs
+            : [track];
+
+      // Start immediately if track already carries its playable YouTube ID or direct audio URL
+      if (track.youtubeVideoId?.trim() || track.audioUrl?.trim()) {
+        await get().selectTrack(track, 'Library', queueToUse);
+        return;
+      }
+
       set({
         currentTrack: track,
         currentSourceTitle: 'Library',
@@ -479,13 +519,6 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
               : base.audioUrl,
         };
       }
-
-      const queueToUse =
-        nextQueue && nextQueue.length > 0
-          ? nextQueue
-          : get().savedSongs.length > 0
-            ? get().savedSongs
-            : [trackToPlay];
 
       await get().selectTrack(trackToPlay, 'Library', queueToUse);
     },
@@ -537,16 +570,20 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     },
 
     selectTrack: async (track, sourceTitle, nextQueue) => {
+      audioService.unlockForUserAction();
+      clearPreloadTimer();
       if (activeAbortController) {
         activeAbortController.abort();
       }
       const controller = new AbortController();
       activeAbortController = controller;
       const requestSeq = ++activeRequestSeq;
+      preloadedRequestSeq = -1;
       handledFinish = false;
       fallbackAttemptedTrackId = null;
+      setPlayIntent('playing');
 
-      audioService.pause();
+      audioService.prepareForNewTrack();
 
       set((state) => ({
         currentTrack: track,
@@ -563,17 +600,24 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       }));
 
       try {
-        await ensureInitialized();
-        const resolved = await resolveStreamUrl(track, controller.signal);
+        const [, resolved] = await Promise.all([
+          ensureInitialized(),
+          resolveStreamUrl(track, controller.signal),
+        ]);
 
         if (controller.signal.aborted || requestSeq !== activeRequestSeq) {
           return;
         }
 
+        const resolvedVideoId = resolved.youtubeVideoId ?? track.youtubeVideoId;
         const enrichedTrack: SpotifyTrack = {
           ...track,
-          audioUrl: resolved.kind === 'audio' ? resolved.streamUrl : track.audioUrl,
-          youtubeVideoId: resolved.youtubeVideoId ?? track.youtubeVideoId,
+          audioUrl: resolvedVideoId
+            ? undefined
+            : resolved.kind === 'audio'
+              ? resolved.streamUrl
+              : track.audioUrl,
+          youtubeVideoId: resolvedVideoId,
           durationSec: resolved.durationSec ?? track.durationSec,
           cover:
             resolved.artworkUrl && !track.cover.imageUrl
@@ -581,25 +625,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
               : track.cover,
         };
 
-        set({
-          currentTrack: enrichedTrack,
-          duration: enrichedTrack.durationSec,
-          isResolving: false,
-          hasLoadedStream: true,
-          playbackStatus: 'buffering',
-        });
-
-        const activeQueue = get().queue;
-        const activeRepeatMode = get().repeatMode;
-        const { prev, next } = getAdjacentTracks(
-          activeQueue,
-          enrichedTrack.id,
-          activeRepeatMode
-        );
-        const prevEntry = prev ? toAdjacentEntry(prev, peekCachedStream(prev)) : null;
-        const nextEntry = next ? toAdjacentEntry(next, peekCachedStream(next)) : null;
-
-        audioService.setRepeatSingle(activeRepeatMode === 'one');
+        audioService.setRepeatSingle(get().repeatMode === 'one');
 
         await audioService.loadAndPlay(
           {
@@ -610,17 +636,24 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
             trackId: enrichedTrack.id,
           },
           toLockScreenMetadata(enrichedTrack),
-          get().volume,
-          { previous: prevEntry, next: nextEntry }
+          get().volume
         );
 
-        if (resolved.kind === 'audio' && !nextEntry) {
-          preResolveNextForLockScreen(
-            enrichedTrack.id,
-            requestSeq,
-            controller.signal
-          );
+        if (controller.signal.aborted || requestSeq !== activeRequestSeq) {
+          return;
         }
+
+        // Release `isResolving` only after `loadAndPlay` initializes playback so
+        // synchronous cleanup status events never overwrite buffering state as paused.
+        set({
+          currentTrack: enrichedTrack,
+          duration: enrichedTrack.durationSec,
+          isResolving: false,
+          hasLoadedStream: true,
+          isPlaying: true,
+          isBuffering: resolved.kind === 'audio',
+          playbackStatus: 'buffering',
+        });
       } catch (err) {
         if (controller.signal.aborted || requestSeq !== activeRequestSeq || isAbortError(err)) {
           return;
@@ -629,7 +662,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         const message =
           err instanceof Error
             ? err.message
-            : 'Unable to resolve Jamendo stream for this track.';
+            : 'Unable to resolve playback stream for this track.';
 
         set({
           isResolving: false,
@@ -639,12 +672,14 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
           playbackStatus: 'error',
           error: message,
         });
+        setPlayIntent(null);
       }
     },
 
     play: () => {
+      audioService.unlockForUserAction();
       const state = get();
-      if (!state.hasLoadedStream) {
+      if (!state.hasLoadedStream || state.playbackStatus === 'error') {
         void state.selectTrack(
           state.currentTrack,
           state.currentSourceTitle,
@@ -652,18 +687,21 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         );
         return;
       }
+      setPlayIntent('playing');
       audioService.play();
       set({ isPlaying: true, playbackStatus: 'playing', error: null });
     },
 
     pause: () => {
+      setPlayIntent('paused');
       audioService.pause();
-      set({ isPlaying: false, playbackStatus: 'paused' });
+      set({ isPlaying: false, isBuffering: false, playbackStatus: 'paused' });
     },
 
     resume: () => {
+      audioService.unlockForUserAction();
       const state = get();
-      if (!state.hasLoadedStream) {
+      if (!state.hasLoadedStream || state.playbackStatus === 'error') {
         void state.selectTrack(
           state.currentTrack,
           state.currentSourceTitle,
@@ -671,14 +709,16 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         );
         return;
       }
+      setPlayIntent('playing');
       audioService.resume();
       set({ isPlaying: true, playbackStatus: 'playing', error: null });
     },
 
     togglePlay: () => {
+      audioService.unlockForUserAction();
       const state = get();
       if (state.isResolving) return;
-      if (!state.hasLoadedStream) {
+      if (!state.hasLoadedStream || state.playbackStatus === 'error') {
         void state.selectTrack(
           state.currentTrack,
           state.currentSourceTitle,
