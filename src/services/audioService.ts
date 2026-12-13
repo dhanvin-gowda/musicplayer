@@ -1,15 +1,15 @@
 import {
-  createAudioPlaylist,
+  createAudioPlayer,
   requestNotificationPermissionsAsync,
   setAudioModeAsync,
   type AudioMetadata,
-  type AudioPlaylist,
-  type AudioPlaylistStatus,
-  type AudioSource,
+  type AudioPlayer,
+  type AudioStatus,
 } from 'expo-audio';
 import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 
+import { webAudioEngine } from '@/services/webAudioEngine';
 import { youtubeBridge } from '@/services/youtubeBridge';
 
 export interface AudioStatusSnapshot {
@@ -24,9 +24,11 @@ export interface AudioStatusSnapshot {
 
 export interface AudioServiceCallbacks {
   onStatusUpdate: (snapshot: AudioStatusSnapshot) => void;
-  onPlaylistTrackChanged?: (trackId: string) => void;
+  onPlayRequested?: () => void;
+  onPauseRequested?: () => void;
   onNextTrack?: () => void;
   onPreviousTrack?: () => void;
+  onSeekTo?: (seconds: number) => void;
 }
 
 export interface PlayableSource {
@@ -37,30 +39,17 @@ export interface PlayableSource {
   trackId?: string;
 }
 
-export interface PlaylistAdjacentEntry {
-  trackId: string;
-  source: AudioSource;
-  metadata?: AudioMetadata;
-}
-
 type ActiveBackend = 'expo-audio' | 'youtube';
 
-interface PlaylistStatusWithError extends AudioPlaylistStatus {
-  error?: string | { message?: string; code?: number } | null;
-}
-
-let playlistInstance: AudioPlaylist | null = null;
+let nativePlayer: AudioPlayer | null = null;
 let statusSubscription: { remove: () => void } | null = null;
-let trackChangedSubscription: { remove: () => void } | null = null;
 let callbacksRef: AudioServiceCallbacks | null = null;
 let audioModeInitialized = false;
 let notificationPermissionRequested = false;
 let activeBackend: ActiveBackend = 'expo-audio';
 let lockScreenActive = false;
 
-let slotTrackIds: string[] = [];
-const slotMetadataByTrackId = new Map<string, AudioMetadata>();
-let activeTrackId: string | null = null;
+let activeLoadSeq = 0;
 
 function clampVolume(volume: number): number {
   if (!Number.isFinite(volume)) return 1;
@@ -73,16 +62,12 @@ function isExpoGoRuntime(): boolean {
   );
 }
 
-function extractStatusError(status: PlaylistStatusWithError): string | null {
-  if (!status.error) return null;
-  if (typeof status.error === 'string') return status.error;
-  if (typeof status.error === 'object' && typeof status.error.message === 'string') {
-    return status.error.message;
-  }
-  return 'Audio playback error.';
-}
-
 async function ensureAudioMode(): Promise<void> {
+  if (Platform.OS === 'web') {
+    audioModeInitialized = true;
+    return;
+  }
+
   if (!audioModeInitialized) {
     audioModeInitialized = true;
     try {
@@ -110,57 +95,19 @@ async function ensureAudioMode(): Promise<void> {
   }
 }
 
-function registerWebMediaSessionFallbacks(): void {
-  if (Platform.OS !== 'web' || typeof navigator === 'undefined') return;
-  const mediaSession = navigator.mediaSession;
-  if (!mediaSession || typeof mediaSession.setActionHandler !== 'function') return;
-
-  try {
-    mediaSession.setActionHandler('nexttrack', () => {
-      if (activeBackend === 'youtube') {
-        callbacksRef?.onNextTrack?.();
-        return;
-      }
-      const playlist = playlistInstance;
-      if (playlist && playlist.currentIndex < playlist.trackCount - 1) {
-        playlist.next();
-      } else {
-        callbacksRef?.onNextTrack?.();
-      }
-    });
-
-    mediaSession.setActionHandler('previoustrack', () => {
-      if (activeBackend === 'youtube') {
-        callbacksRef?.onPreviousTrack?.();
-        return;
-      }
-      const playlist = playlistInstance;
-      if (playlist && playlist.currentIndex > 0) {
-        playlist.previous();
-      } else {
-        callbacksRef?.onPreviousTrack?.();
-      }
-    });
-  } catch {
-    // Ignore unsupported MediaSession action handlers
-  }
-}
-
-function applyLockScreenMetadata(
-  playlist: AudioPlaylist,
+function applyNativeLockScreenMetadata(
+  player: AudioPlayer,
   metadata?: AudioMetadata
 ): void {
-  if (!metadata) return;
+  if (Platform.OS === 'web' || !metadata) return;
   // Expo Go on Android lacks the AudioControlsService manifest declaration from config plugins.
   if (Platform.OS === 'android' && isExpoGoRuntime()) return;
 
   try {
     if (lockScreenActive) {
-      playlist.updateLockScreenMetadata(metadata);
+      player.updateLockScreenMetadata(metadata);
     } else {
-      playlist.setActiveForLockScreen(true, metadata, {
-        showNextTrack: true,
-        showPreviousTrack: true,
+      player.setActiveForLockScreen(true, metadata, {
         showSeekForward: true,
         showSeekBackward: true,
         seekForwardIntervalSeconds: 10,
@@ -168,37 +115,33 @@ function applyLockScreenMetadata(
       });
       lockScreenActive = true;
     }
-    registerWebMediaSessionFallbacks();
   } catch {
     // Ignore on environments without native lock-screen controls
   }
 }
 
-function clearLockScreen(playlist: AudioPlaylist | null): void {
-  if (!playlist || !lockScreenActive) return;
+function clearNativeLockScreen(player: AudioPlayer | null): void {
+  if (!player || !lockScreenActive) return;
   lockScreenActive = false;
   try {
-    playlist.clearLockScreenControls();
+    player.clearLockScreenControls();
   } catch {
     // Ignore
   }
 }
 
-function getOrCreatePlaylist(): AudioPlaylist {
-  if (!playlistInstance) {
-    playlistInstance = createAudioPlaylist({
-      sources: [],
+function getOrCreateNativePlayer(): AudioPlayer {
+  if (!nativePlayer) {
+    nativePlayer = createAudioPlayer(null, {
       updateInterval: 250,
-      loop: 'none',
     });
   }
 
   if (!statusSubscription) {
-    statusSubscription = playlistInstance.addListener(
-      'playlistStatusUpdate',
-      (rawStatus: AudioPlaylistStatus) => {
+    statusSubscription = nativePlayer.addListener(
+      'playbackStatusUpdate',
+      (status: AudioStatus) => {
         if (activeBackend !== 'expo-audio') return;
-        const status = rawStatus as PlaylistStatusWithError;
         callbacksRef?.onStatusUpdate({
           isPlaying: status.playing,
           isBuffering: status.isBuffering,
@@ -206,31 +149,13 @@ function getOrCreatePlaylist(): AudioPlaylist {
           currentTime: status.currentTime ?? 0,
           duration: status.duration ?? 0,
           didJustFinish: Boolean(status.didJustFinish),
-          error: extractStatusError(status),
+          error: status.error ?? null,
         });
       }
     );
   }
 
-  if (!trackChangedSubscription) {
-    trackChangedSubscription = playlistInstance.addListener(
-      'trackChanged',
-      ({ currentIndex }) => {
-        if (activeBackend !== 'expo-audio') return;
-        const nextTrackId = slotTrackIds[currentIndex];
-        if (!nextTrackId || nextTrackId === activeTrackId) return;
-
-        activeTrackId = nextTrackId;
-        const meta = slotMetadataByTrackId.get(nextTrackId);
-        if (meta && playlistInstance) {
-          applyLockScreenMetadata(playlistInstance, meta);
-        }
-        callbacksRef?.onPlaylistTrackChanged?.(nextTrackId);
-      }
-    );
-  }
-
-  return playlistInstance;
+  return nativePlayer;
 }
 
 export const audioService = {
@@ -240,116 +165,114 @@ export const audioService = {
       if (activeBackend !== 'youtube') return;
       callbacksRef?.onStatusUpdate(snapshot);
     });
+
+    if (Platform.OS === 'web') {
+      webAudioEngine.setCallbacks({
+        onStatusUpdate: (snapshot) => {
+          if (activeBackend !== 'expo-audio') return;
+          callbacksRef?.onStatusUpdate(snapshot);
+        },
+        onPlayRequested: () => callbacksRef?.onPlayRequested?.(),
+        onPauseRequested: () => callbacksRef?.onPauseRequested?.(),
+        onNextTrack: () => callbacksRef?.onNextTrack?.(),
+        onPreviousTrack: () => callbacksRef?.onPreviousTrack?.(),
+        onSeekTo: (seconds) => callbacksRef?.onSeekTo?.(seconds),
+      });
+      audioModeInitialized = true;
+      return;
+    }
+
     await ensureAudioMode();
-    getOrCreatePlaylist();
+    getOrCreateNativePlayer();
+  },
+
+  /**
+   * Unlocks Web Audio inside the synchronous click/tap handler before any async awaits.
+   */
+  unlockForUserAction(): void {
+    if (Platform.OS === 'web') {
+      webAudioEngine.unlockFromUserGesture();
+    }
   },
 
   async loadAndPlay(
     source: PlayableSource,
     metadata?: AudioMetadata,
-    volume?: number,
-    adjacent?: {
-      previous?: PlaylistAdjacentEntry | null;
-      next?: PlaylistAdjacentEntry | null;
-    }
+    volume?: number
   ): Promise<void> {
-    await ensureAudioMode();
+    const loadSeq = ++activeLoadSeq;
+    if (!audioModeInitialized && Platform.OS !== 'web') {
+      await ensureAudioMode();
+      if (loadSeq !== activeLoadSeq) return;
+    }
 
     if (source.kind === 'youtube' && source.youtubeVideoId) {
-      if (playlistInstance) {
+      // Switch activeBackend first so clearing the audio player emits no stale events.
+      activeBackend = 'youtube';
+
+      if (Platform.OS === 'web') {
+        webAudioEngine.clearActiveSource();
+      } else if (nativePlayer) {
         try {
-          playlistInstance.pause();
+          nativePlayer.pause();
+          nativePlayer.replace(null);
         } catch {
           // Ignore
         }
-        clearLockScreen(playlistInstance);
+        clearNativeLockScreen(nativePlayer);
       }
-      activeBackend = 'youtube';
-      activeTrackId = source.trackId ?? null;
+
       youtubeBridge.loadVideo(source.youtubeVideoId, volume);
       return;
     }
 
     youtubeBridge.pause();
     activeBackend = 'expo-audio';
-    const playlist = getOrCreatePlaylist();
+
+    if (Platform.OS === 'web') {
+      webAudioEngine.loadAndPlay(source.streamUrl, metadata, volume);
+      return;
+    }
+
+    const player = getOrCreateNativePlayer();
     if (typeof volume === 'number') {
-      playlist.volume = clampVolume(volume);
+      player.volume = clampVolume(volume);
     }
 
-    const currentId = source.trackId ?? `track-${Date.now()}`;
-    slotMetadataByTrackId.clear();
-    if (metadata) {
-      slotMetadataByTrackId.set(currentId, metadata);
-    }
-
-    const nextSlots: string[] = [];
-    const sourcesToAdd: AudioSource[] = [];
-
-    if (adjacent?.previous) {
-      nextSlots.push(adjacent.previous.trackId);
-      sourcesToAdd.push(adjacent.previous.source);
-      if (adjacent.previous.metadata) {
-        slotMetadataByTrackId.set(
-          adjacent.previous.trackId,
-          adjacent.previous.metadata
-        );
-      }
-    }
-
-    const targetIndex = nextSlots.length;
-    nextSlots.push(currentId);
-    sourcesToAdd.push({
+    // Use AudioPlayer.replace() on Native so ExoPlayer/AVPlayer prepares cleanly and honors HTTP headers.
+    player.replace({
       uri: source.streamUrl,
       headers: source.headers,
       name: metadata?.title,
     });
-
-    if (adjacent?.next) {
-      nextSlots.push(adjacent.next.trackId);
-      sourcesToAdd.push(adjacent.next.source);
-      if (adjacent.next.metadata) {
-        slotMetadataByTrackId.set(adjacent.next.trackId, adjacent.next.metadata);
-      }
-    }
-
-    activeTrackId = currentId;
-    slotTrackIds = nextSlots;
-
-    playlist.clear();
-    for (const entry of sourcesToAdd) {
-      playlist.add(entry);
-    }
-    if (targetIndex > 0) {
-      playlist.skipTo(targetIndex);
-    }
-
-    playlist.play();
-    applyLockScreenMetadata(playlist, metadata);
+    player.play();
+    applyNativeLockScreenMetadata(player, metadata);
   },
 
-  appendNextTrack(entry: PlaylistAdjacentEntry): void {
-    if (activeBackend !== 'expo-audio' || !playlistInstance) return;
-    if (!activeTrackId) return;
-
-    const currentIdx = slotTrackIds.indexOf(activeTrackId);
-    if (currentIdx === -1) return;
-
-    // Only append if there is no next slot yet so active playback is never interrupted
-    if (currentIdx < slotTrackIds.length - 1) return;
-
-    slotTrackIds.push(entry.trackId);
-    if (entry.metadata) {
-      slotMetadataByTrackId.set(entry.trackId, entry.metadata);
+  prepareForNewTrack(): void {
+    activeLoadSeq += 1;
+    youtubeBridge.pause();
+    if (Platform.OS === 'web') {
+      webAudioEngine.abortAndPrepare();
+      return;
     }
-    playlistInstance.add(entry.source);
-    registerWebMediaSessionFallbacks();
+    if (nativePlayer) {
+      try {
+        nativePlayer.pause();
+      } catch {
+        // Ignore pause errors during transition
+      }
+    }
   },
 
   setRepeatSingle(isSingle: boolean): void {
-    if (!playlistInstance) return;
+    if (Platform.OS === 'web') {
+      webAudioEngine.setRepeatSingle(isSingle);
+      return;
+    }
+    if (!nativePlayer) return;
     try {
-      playlistInstance.loop = isSingle ? 'single' : 'none';
+      nativePlayer.loop = isSingle;
     } catch {
       // Ignore
     }
@@ -360,8 +283,12 @@ export const audioService = {
       youtubeBridge.play();
       return;
     }
-    const playlist = getOrCreatePlaylist();
-    playlist.play();
+    if (Platform.OS === 'web') {
+      webAudioEngine.play();
+      return;
+    }
+    const player = getOrCreateNativePlayer();
+    player.play();
   },
 
   resume(): void {
@@ -369,8 +296,12 @@ export const audioService = {
       youtubeBridge.play();
       return;
     }
-    const playlist = getOrCreatePlaylist();
-    playlist.play();
+    if (Platform.OS === 'web') {
+      webAudioEngine.resume();
+      return;
+    }
+    const player = getOrCreateNativePlayer();
+    player.play();
   },
 
   pause(): void {
@@ -378,8 +309,12 @@ export const audioService = {
       youtubeBridge.pause();
       return;
     }
-    if (!playlistInstance) return;
-    playlistInstance.pause();
+    if (Platform.OS === 'web') {
+      webAudioEngine.pause();
+      return;
+    }
+    if (!nativePlayer) return;
+    nativePlayer.pause();
   },
 
   async seek(seconds: number): Promise<void> {
@@ -388,8 +323,12 @@ export const audioService = {
       youtubeBridge.seekTo(safeSeconds);
       return;
     }
-    if (!playlistInstance) return;
-    await playlistInstance.seekTo(safeSeconds);
+    if (Platform.OS === 'web') {
+      webAudioEngine.seek(safeSeconds);
+      return;
+    }
+    if (!nativePlayer) return;
+    await nativePlayer.seekTo(safeSeconds);
   },
 
   setVolume(volume: number): void {
@@ -397,33 +336,34 @@ export const audioService = {
     if (activeBackend === 'youtube') {
       youtubeBridge.setVolume(clamped);
     }
-    const playlist = getOrCreatePlaylist();
-    playlist.volume = clamped;
+    if (Platform.OS === 'web') {
+      webAudioEngine.setVolume(clamped);
+      return;
+    }
+    const player = getOrCreateNativePlayer();
+    player.volume = clamped;
   },
 
   dispose(): void {
+    activeLoadSeq += 1;
     youtubeBridge.pause();
     youtubeBridge.setStatusListener(null);
+    if (Platform.OS === 'web') {
+      webAudioEngine.dispose();
+    }
     if (statusSubscription) {
       statusSubscription.remove();
       statusSubscription = null;
     }
-    if (trackChangedSubscription) {
-      trackChangedSubscription.remove();
-      trackChangedSubscription = null;
-    }
-    if (playlistInstance) {
-      clearLockScreen(playlistInstance);
+    if (nativePlayer) {
+      clearNativeLockScreen(nativePlayer);
       try {
-        playlistInstance.destroy();
+        nativePlayer.remove();
       } catch {
         // Ignore cleanup errors
       }
-      playlistInstance = null;
+      nativePlayer = null;
     }
-    slotTrackIds = [];
-    slotMetadataByTrackId.clear();
-    activeTrackId = null;
     callbacksRef = null;
   },
 };

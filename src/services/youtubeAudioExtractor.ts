@@ -8,7 +8,7 @@ import {
 
 export type { ExtractedAudioStream } from '@/services/youtubeAudioShared';
 
-const CACHE_LIMIT = 60;
+const CACHE_LIMIT = 80;
 const extractedCache = new Map<string, ExtractedAudioStream>();
 const forcedPoVideoIds = new Set<string>();
 
@@ -34,6 +34,13 @@ async function getExtractorInnertube(): Promise<Innertube> {
       });
   }
   return innertubePromise;
+}
+
+/**
+ * Pre-warms the native InnerTube extractor instance in the background on app launch.
+ */
+export function warmAudioEngine(): void {
+  void getExtractorInnertube().catch(() => {});
 }
 
 const nativePoProvider = getNativePoTokenProvider(getExtractorInnertube);
@@ -88,4 +95,14 @@ export async function resolveYouTubeAudioStream(
   } catch {
     return null;
   }
+}
+
+/**
+ * Pre-resolves and caches a YouTube audio stream on native devices for upcoming tracks.
+ */
+export async function warmYouTubeAudioStream(
+  videoId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  await resolveYouTubeAudioStream(videoId, signal);
 }

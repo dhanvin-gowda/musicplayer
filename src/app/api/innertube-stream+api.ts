@@ -1,5 +1,6 @@
 import type Innertube from 'youtubei.js';
 
+import { fetchWithTimeout } from '@/services/asyncHelpers';
 import { getServerPoTokenProvider } from '@/services/serverPoToken';
 import {
   extractAudioStreamFromInnertube,
@@ -7,8 +8,10 @@ import {
 } from '@/services/youtubeAudioShared';
 
 const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{6,20}$/;
-const CACHE_LIMIT = 80;
+const UPSTREAM_FETCH_TIMEOUT_MS = 15_000;
+const CACHE_LIMIT = 120;
 const serverStreamCache = new Map<string, ExtractedAudioStream>();
+const inFlightResolutions = new Map<string, Promise<ExtractedAudioStream | null>>();
 
 let serverInnertubePromise: Promise<Innertube> | null = null;
 
@@ -39,6 +42,8 @@ function getServerInnertube(): Promise<Innertube> {
   return serverInnertubePromise;
 }
 
+// Warmed explicitly via GET /api/innertube-stream?warm=1 or on first stream request
+
 const serverPoProvider = getServerPoTokenProvider(getServerInnertube);
 
 async function resolveStream(
@@ -55,29 +60,47 @@ async function resolveStream(
     }
   }
 
-  const yt = await getServerInnertube();
-  const extracted = await extractAudioStreamFromInnertube(
-    yt,
-    videoId,
-    undefined,
-    {
-      poTokenProvider: serverPoProvider,
-      forcePoToken,
-    }
-  );
-  if (!extracted) return null;
-
-  if (serverStreamCache.size >= CACHE_LIMIT) {
-    const oldest = serverStreamCache.keys().next().value;
-    if (oldest) serverStreamCache.delete(oldest);
+  const flightKey = `${videoId}:${forcePoToken ? '1' : '0'}`;
+  const existingFlight = inFlightResolutions.get(flightKey);
+  if (existingFlight) {
+    return existingFlight;
   }
-  serverStreamCache.set(videoId, extracted);
 
-  return extracted;
+  const resolvePromise = (async (): Promise<ExtractedAudioStream | null> => {
+    const yt = await getServerInnertube();
+    const extracted = await extractAudioStreamFromInnertube(
+      yt,
+      videoId,
+      undefined,
+      {
+        poTokenProvider: serverPoProvider,
+        forcePoToken,
+        allowHls: false,
+      }
+    );
+    if (!extracted) return null;
+
+    if (serverStreamCache.size >= CACHE_LIMIT) {
+      const oldest = serverStreamCache.keys().next().value;
+      if (oldest) serverStreamCache.delete(oldest);
+    }
+    serverStreamCache.set(videoId, extracted);
+
+    return extracted;
+  })().finally(() => {
+    inFlightResolutions.delete(flightKey);
+  });
+
+  inFlightResolutions.set(flightKey, resolvePromise);
+  return resolvePromise;
 }
 
 export async function GET(request: Request): Promise<Response> {
   const url = new URL(request.url);
+  if (url.searchParams.get('warm') === '1') {
+    void getServerInnertube().catch(() => {});
+    return Response.json({ ok: true });
+  }
   const videoId = url.searchParams.get('videoId')?.trim() ?? '';
   const probe = url.searchParams.get('probe') === '1';
   const force = url.searchParams.get('force') === '1';
@@ -88,6 +111,9 @@ export async function GET(request: Request): Promise<Response> {
 
   try {
     const stream = await resolveStream(videoId, force);
+    if (request.signal?.aborted) {
+      return new Response(null, { status: 499 });
+    }
     if (!stream) {
       return Response.json(
         { ok: false, error: 'No direct audio stream available' },
@@ -104,34 +130,77 @@ export async function GET(request: Request): Promise<Response> {
       });
     }
 
-    const upstreamHeaders = new Headers(stream.headers);
+    let activeStream = stream;
+    const upstreamHeaders = new Headers(activeStream.headers);
     const range = request.headers.get('range');
     if (range) {
       upstreamHeaders.set('Range', range);
     }
 
-    let upstream = await fetch(stream.url, { headers: upstreamHeaders });
+    let upstream: Response | null = null;
+    try {
+      upstream = await fetchWithTimeout(
+        activeStream.url,
+        { headers: upstreamHeaders, signal: request.signal },
+        UPSTREAM_FETCH_TIMEOUT_MS
+      );
+    } catch {
+      if (request.signal?.aborted) {
+        return new Response(null, { status: 499 });
+      }
+      upstream = null;
+    }
 
-    // Retry once forcing a fresh PO Token + InnerTube stream if upstream returned 403/410
-    if (upstream.status === 403 || upstream.status === 410) {
+    // Retry once forcing a fresh PO Token + InnerTube stream if upstream timed out, dropped,
+    // or returned 403/410/5xx (common when resuming a paused Range stream).
+    if (!upstream || upstream.status === 403 || upstream.status === 410 || upstream.status >= 500) {
+      if (upstream) {
+        void upstream.body?.cancel?.().catch(() => {});
+      }
+      serverStreamCache.delete(videoId);
       const refreshed = await resolveStream(videoId, true);
+      if (request.signal?.aborted) {
+        return new Response(null, { status: 499 });
+      }
       if (refreshed) {
+        activeStream = refreshed;
         const retryHeaders = new Headers(refreshed.headers);
         if (range) retryHeaders.set('Range', range);
-        upstream = await fetch(refreshed.url, { headers: retryHeaders });
+        upstream = await fetchWithTimeout(
+          refreshed.url,
+          { headers: retryHeaders, signal: request.signal },
+          UPSTREAM_FETCH_TIMEOUT_MS
+        );
       }
     }
 
-    if (!upstream.ok && upstream.status !== 206) {
+    if (!upstream || (!upstream.ok && upstream.status !== 206)) {
+      if (upstream) {
+        void upstream.body?.cancel?.().catch(() => {});
+      }
+      serverStreamCache.delete(videoId);
       return Response.json(
-        { ok: false, error: `Upstream audio error (${upstream.status})` },
+        { ok: false, error: `Upstream audio error (${upstream?.status ?? 'network'})` },
         { status: 502 }
+      );
+    }
+
+    if (request.signal && upstream.body) {
+      const bodyToCancel = upstream.body;
+      request.signal.addEventListener(
+        'abort',
+        () => {
+          void bodyToCancel.cancel().catch(() => {});
+        },
+        { once: true }
       );
     }
 
     const responseHeaders = new Headers();
     const contentType =
-      upstream.headers.get('content-type') || stream.mimeType?.split(';')[0] || 'audio/mp4';
+      upstream.headers.get('content-type') ||
+      activeStream.mimeType?.split(';')[0] ||
+      'audio/mp4';
     responseHeaders.set('Content-Type', contentType);
     responseHeaders.set('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
     responseHeaders.set('Cache-Control', 'no-store');
@@ -150,6 +219,9 @@ export async function GET(request: Request): Promise<Response> {
       headers: responseHeaders,
     });
   } catch {
+    if (request.signal?.aborted) {
+      return new Response(null, { status: 499 });
+    }
     return Response.json(
       { ok: false, error: 'Failed to resolve YouTube audio stream' },
       { status: 500 }

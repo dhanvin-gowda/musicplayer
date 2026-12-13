@@ -1,4 +1,4 @@
-import type { Helpers, YTNodes, YTMusic } from 'youtubei.js';
+import type { Helpers, YTMusic, YTNodes } from 'youtubei.js';
 
 import {
   MOCK_COLLECTIONS,
@@ -8,6 +8,7 @@ import {
 } from '@/data/mock-spotify';
 
 export type SuggestionKind = 'song' | 'artist' | 'album' | 'playlist';
+export type SearchFilter = 'all' | 'songs' | 'albums' | 'artists' | 'playlists';
 
 export interface SearchSuggestionItem {
   id: string;
@@ -25,6 +26,9 @@ export interface SearchSuggestionResponse {
   topResult?: SearchSuggestionItem;
   items: SearchSuggestionItem[];
   similarItems?: SearchSuggestionItem[];
+  filter?: SearchFilter;
+  continuationToken?: string | null;
+  hasMore?: boolean;
   source: 'innertube' | 'local';
 }
 
@@ -181,7 +185,7 @@ function buildItemDedupeKey(item: SearchSuggestionItem): string {
   const normTitle = normalizeSearchText(item.title);
   const artistPart = normalizeSearchText(
     item.track?.artist ||
-      item.subtitle.replace(/^(Song|Video|Album|Playlist|Artist)\s*•\s*/i, '')
+    item.subtitle.replace(/^(Song|Video|Album|Playlist|Artist)\s*•\s*/i, '')
   );
   return `${item.kind}:${normTitle}::${artistPart}`;
 }
@@ -535,17 +539,17 @@ function extractCandidatesFromSearch(
             track:
               kind === 'song'
                 ? {
-                    id: `ytm-${videoId ?? `${sIdx}-${cardTitle}`}`,
-                    title: cardTitle,
-                    artist: cardSub.replace(/^(Song|Video)\s*•\s*/i, ''),
-                    album: 'Top Result',
-                    durationLabel: '3:20',
-                    durationSec: 200,
-                    youtubeVideoId: videoId,
-                    explicit,
-                    cover,
-                    lyricsPreview: [`${cardTitle}`, cardSub],
-                  }
+                  id: `ytm-${videoId ?? `${sIdx}-${cardTitle}`}`,
+                  title: cardTitle,
+                  artist: cardSub.replace(/^(Song|Video)\s*•\s*/i, ''),
+                  album: 'Top Result',
+                  durationLabel: '3:20',
+                  durationSec: 200,
+                  youtubeVideoId: videoId,
+                  explicit,
+                  cover,
+                  lyricsPreview: [`${cardTitle}`, cardSub],
+                }
                 : undefined,
           },
         });
@@ -586,6 +590,29 @@ function extractCandidatesFromSearch(
   return candidates;
 }
 
+function deduplicateOrderedItems(items: SearchSuggestionItem[]): SearchSuggestionItem[] {
+  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
+  const ordered: SearchSuggestionItem[] = [];
+
+  for (const item of items) {
+    const vid = item.track?.youtubeVideoId;
+    if (vid) {
+      if (seenIds.has(vid)) continue;
+      seenIds.add(vid);
+    }
+
+    const dedupeKey = `${item.kind}:${normalizeSearchText(item.title)}:${normalizeSearchText(
+      item.track?.artist || item.subtitle
+    )}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+    ordered.push(item);
+  }
+
+  return ordered;
+}
+
 export function parseInnerTubeMusicSearch(
   rawQuery: string,
   search: YTMusic.Search,
@@ -593,21 +620,30 @@ export function parseInnerTubeMusicSearch(
     songSearch?: YTMusic.Search | null;
     upNext?: YTNodes.PlaylistPanel | null;
     querySuggestions?: string[];
+    filter?: SearchFilter;
+    preserveProviderOrder?: boolean;
+    continuationToken?: string | null;
+    hasMore?: boolean;
   }
 ): SearchSuggestionResponse {
+  const preserveOrder = options?.preserveProviderOrder ?? true;
   const candidates = [
     ...extractCandidatesFromSearch(search, true),
     ...extractCandidatesFromSearch(options?.songSearch, false),
   ];
 
-  const rankedItems = rankSearchItems(rawQuery, candidates).slice(0, 20);
-  const topResult = rankedItems[0];
-  const similarItems = parseInnerTubeUpNext(options?.upNext, rankedItems);
+  const orderedItems = preserveOrder
+    ? deduplicateOrderedItems(candidates.map((c) => c.item)).slice(0, 30)
+    : rankSearchItems(rawQuery, candidates).slice(0, 20);
+  const topResult = orderedItems[0];
+  const similarItems = options?.upNext
+    ? parseInnerTubeUpNext(options.upNext, orderedItems)
+    : [];
 
   const qLower = rawQuery.trim().toLowerCase();
   const autoSuggestions = Array.from(
     new Set(
-      rankedItems
+      orderedItems
         .map((i) => i.title)
         .filter((t) => t.toLowerCase() !== qLower && t.toLowerCase().includes(qLower))
     )
@@ -619,8 +655,41 @@ export function parseInnerTubeMusicSearch(
         ? options.querySuggestions.slice(0, 6)
         : autoSuggestions,
     topResult,
-    items: rankedItems,
+    items: orderedItems,
     similarItems,
+    filter: options?.filter ?? 'all',
+    continuationToken: options?.continuationToken ?? null,
+    hasMore: Boolean(options?.hasMore),
+    source: 'innertube',
+  };
+}
+
+type YTMusicSearchContinuation = Awaited<ReturnType<YTMusic.Search['getContinuation']>>;
+
+export function parseInnerTubeSearchContinuation(
+  continuation: YTMusicSearchContinuation,
+  options?: {
+    filter?: SearchFilter;
+    continuationToken?: string | null;
+    hasMore?: boolean;
+  }
+): SearchSuggestionResponse {
+  const rawItems: SearchSuggestionItem[] = [];
+  continuation.contents?.contents?.forEach((node: Helpers.YTNode, idx: number) => {
+    if (isResponsiveListItemNode(node)) {
+      const mapped = mapResponsiveListItem(node, idx);
+      if (mapped) rawItems.push(mapped);
+    }
+  });
+
+  const orderedItems = deduplicateOrderedItems(rawItems);
+  return {
+    querySuggestions: [],
+    items: orderedItems,
+    similarItems: [],
+    filter: options?.filter ?? 'all',
+    continuationToken: options?.continuationToken ?? null,
+    hasMore: Boolean(options?.hasMore),
     source: 'innertube',
   };
 }

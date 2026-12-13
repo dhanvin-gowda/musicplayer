@@ -1,5 +1,6 @@
 import type Innertube from 'youtubei.js';
 
+import { awaitWithAbort, withTimeout } from '@/services/asyncHelpers';
 import {
   attachPoTokenToStreamUrl,
   isBotBlockedError,
@@ -25,6 +26,7 @@ export interface ExtractedAudioStream {
 export interface ExtractAudioOptions {
   poTokenProvider?: PoTokenProvider;
   forcePoToken?: boolean;
+  allowHls?: boolean;
 }
 
 export const STREAM_TTL_MS = 45 * 60 * 1000;
@@ -36,10 +38,13 @@ const CLIENT_USER_AGENTS: Partial<Record<InnerTubeClient, string>> = {
   TV: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
 };
 
-const AUDIO_CLIENTS: readonly InnerTubeClient[] = [
+const FAST_CLIENTS: readonly InnerTubeClient[] = [
   'IOS',
   'ANDROID_VR',
   'ANDROID',
+];
+
+const FALLBACK_CLIENTS: readonly InnerTubeClient[] = [
   'TV',
   'MWEB',
   'YTMUSIC',
@@ -51,6 +56,11 @@ const PO_REQUIRED_CLIENTS = new Set<InnerTubeClient>([
   'YTMUSIC',
   'WEB',
 ]);
+
+const CLIENT_ATTEMPT_TIMEOUT_MS = 4500;
+const PO_TOKEN_TIMEOUT_MS = 12_000;
+let lastWorkingClient: InnerTubeClient | null = null;
+const inFlightExtractions = new Map<string, Promise<ExtractedAudioStream | null>>();
 
 function isAudioFormat(format: Format): boolean {
   return Boolean(format.has_audio && !format.has_video && !format.is_type_otf);
@@ -78,19 +88,16 @@ function pickBestAudioFormat(
   return muxedWithUrl[0] ?? null;
 }
 
-function applySessionPoToken(
+function applySessionVisitorData(
   yt: Innertube,
-  poToken?: string,
   visitorData?: string
 ): void {
-  if (visitorData && yt.session?.context?.client) {
+  if (
+    visitorData &&
+    yt.session?.context?.client &&
+    !yt.session.context.client.visitorData
+  ) {
     yt.session.context.client.visitorData = visitorData;
-  }
-  if (poToken && yt.session) {
-    yt.session.po_token = poToken;
-    if (yt.session.player) {
-      yt.session.player.po_token = poToken;
-    }
   }
 }
 
@@ -99,7 +106,8 @@ async function resolveVideoInfoStream(
   videoId: string,
   client: InnerTubeClient,
   expiresAtMs: number,
-  poToken?: string
+  poToken?: string,
+  allowHls = true
 ): Promise<{
   stream: ExtractedAudioStream | null;
   needsPoToken: boolean;
@@ -184,7 +192,7 @@ async function resolveVideoInfoStream(
     }
   }
 
-  if (streamingData.hls_manifest_url) {
+  if (allowHls && streamingData.hls_manifest_url) {
     return {
       stream: {
         url: attachPoTokenToStreamUrl(streamingData.hls_manifest_url, poToken),
@@ -201,10 +209,44 @@ async function resolveVideoInfoStream(
   return { stream: null, needsPoToken: !poToken };
 }
 
+function raceFirstResolvedStream(
+  tasks: Promise<{ client: InnerTubeClient; stream: ExtractedAudioStream | null }>[]
+): Promise<{ client: InnerTubeClient; stream: ExtractedAudioStream } | null> {
+  if (tasks.length === 0) return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    let remaining = tasks.length;
+    let settled = false;
+
+    for (const task of tasks) {
+      task.then(
+        (result) => {
+          if (!settled && result.stream) {
+            settled = true;
+            resolve({ client: result.client, stream: result.stream });
+            return;
+          }
+          remaining -= 1;
+          if (!settled && remaining === 0) {
+            resolve(null);
+          }
+        },
+        () => {
+          remaining -= 1;
+          if (!settled && remaining === 0) {
+            resolve(null);
+          }
+        }
+      );
+    }
+  });
+}
+
 /**
  * Resolves a direct audio-only (or HLS) stream URL for a YouTube video ID using InnerTube.
- * Tries fast clients first and automatically mints & attaches PO tokens whenever required
- * (bot checks, LOGIN_REQUIRED, 403, missing streaming_data, or Web clients).
+ * Races fast clients in parallel (prioritizing `lastWorkingClient`), falls back sequentially
+ * through PO-token clients (`TV`, `MWEB`, `YTMUSIC`, `WEB`) with a 4500ms per-client timeout,
+ * and deduplicates concurrent extractions independently of individual caller AbortSignals.
  */
 export async function extractAudioStreamFromInnertube(
   yt: Innertube,
@@ -212,88 +254,182 @@ export async function extractAudioStreamFromInnertube(
   signal?: AbortSignal,
   options?: ExtractAudioOptions
 ): Promise<ExtractedAudioStream | null> {
-  const expiresAtMs = Date.now() + STREAM_TTL_MS;
-  const provider = options?.poTokenProvider;
-
-  const tokenHolder: { current: PoTokenResult | null } = { current: null };
-  const ensurePoToken = async (forceRefresh = false): Promise<string | undefined> => {
-    if (!provider) return undefined;
-    if (!forceRefresh && tokenHolder.current?.poToken) {
-      return tokenHolder.current.poToken;
-    }
-
-    const minted = await provider.getContentToken(videoId, forceRefresh);
-    if (!minted?.poToken) return undefined;
-
-    tokenHolder.current = minted;
-    applySessionPoToken(yt, minted.poToken, minted.visitorData);
-    return minted.poToken;
-  };
-
-  if (options?.forcePoToken) {
-    await ensurePoToken(true);
+  if (signal?.aborted) {
+    return null;
   }
 
-  for (const client of AUDIO_CLIENTS) {
-    if (signal?.aborted) return null;
+  const allowHls = options?.allowHls ?? true;
+  const dedupeKey = `${videoId}:${options?.forcePoToken ? '1' : '0'}:${allowHls ? 'hls' : 'direct'}`;
+  let flightPromise = inFlightExtractions.get(dedupeKey);
 
-    const requirePoForClient =
-      Boolean(options?.forcePoToken) ||
-      PO_REQUIRED_CLIENTS.has(client) ||
-      Boolean(tokenHolder.current?.poToken);
+  if (!flightPromise) {
+    const runExtraction = async (): Promise<ExtractedAudioStream | null> => {
+      const expiresAtMs = Date.now() + STREAM_TTL_MS;
+      const provider = options?.poTokenProvider;
 
-    let activePoToken = requirePoForClient ? await ensurePoToken(false) : undefined;
-
-    try {
-      let attempt = await resolveVideoInfoStream(
-        yt,
-        videoId,
-        client,
-        expiresAtMs,
-        activePoToken
-      );
-
-      if (attempt.stream) {
-        return attempt.stream;
-      }
-
-      if (attempt.needsPoToken && !activePoToken && provider && !signal?.aborted) {
-        activePoToken = await ensurePoToken(false);
-        if (activePoToken) {
-          attempt = await resolveVideoInfoStream(
-            yt,
-            videoId,
-            client,
-            expiresAtMs,
-            activePoToken
-          );
-          if (attempt.stream) {
-            return attempt.stream;
-          }
+      const tokenHolder: { current: PoTokenResult | null } = { current: null };
+      let poTokenFlight: Promise<string | undefined> | null = null;
+      const ensurePoToken = async (
+        forceRefresh = false
+      ): Promise<string | undefined> => {
+        if (!provider) return undefined;
+        if (!forceRefresh && tokenHolder.current?.poToken) {
+          return tokenHolder.current.poToken;
         }
+        if (!forceRefresh && poTokenFlight) {
+          return poTokenFlight;
+        }
+
+        const flight = withTimeout(
+          provider.getContentToken(videoId, forceRefresh),
+          PO_TOKEN_TIMEOUT_MS
+        )
+          .then((minted) => {
+            if (!minted?.poToken) return undefined;
+            tokenHolder.current = minted;
+            applySessionVisitorData(yt, minted.visitorData);
+            return minted.poToken;
+          })
+          .finally(() => {
+            if (poTokenFlight === flight) {
+              poTokenFlight = null;
+            }
+          });
+
+        poTokenFlight = flight;
+        return flight;
+      };
+
+      if (options?.forcePoToken) {
+        await ensurePoToken(true);
       }
-    } catch (err) {
-      if (!activePoToken && provider && isBotBlockedError(err) && !signal?.aborted) {
+
+      const trySingleClient = async (
+        client: InnerTubeClient
+      ): Promise<ExtractedAudioStream | null> => {
+        const isWebPoClient = PO_REQUIRED_CLIENTS.has(client);
+        const requirePoForClient =
+          isWebPoClient || (client === 'TV' && Boolean(options?.forcePoToken));
+
+        let activePoToken = requirePoForClient
+          ? await ensurePoToken(false)
+          : undefined;
+
         try {
-          activePoToken = await ensurePoToken(false);
-          if (activePoToken) {
-            const retry = await resolveVideoInfoStream(
+          let attempt = await withTimeout(
+            resolveVideoInfoStream(
               yt,
               videoId,
               client,
               expiresAtMs,
-              activePoToken
-            );
-            if (retry.stream) {
-              return retry.stream;
+              activePoToken,
+              allowHls
+            ),
+            CLIENT_ATTEMPT_TIMEOUT_MS
+          );
+
+          if (attempt?.stream) {
+            return attempt.stream;
+          }
+
+          if (attempt?.needsPoToken && !activePoToken && provider && isWebPoClient) {
+            activePoToken = await ensurePoToken(false);
+            if (activePoToken) {
+              attempt = await withTimeout(
+                resolveVideoInfoStream(
+                  yt,
+                  videoId,
+                  client,
+                  expiresAtMs,
+                  activePoToken,
+                  allowHls
+                ),
+                CLIENT_ATTEMPT_TIMEOUT_MS
+              );
+              if (attempt?.stream) {
+                return attempt.stream;
+              }
             }
           }
-        } catch {
-          // Continue to next InnerTube client
+        } catch (err) {
+          if (!activePoToken && provider && isWebPoClient && isBotBlockedError(err)) {
+            try {
+              activePoToken = await ensurePoToken(false);
+              if (activePoToken) {
+                const retry = await withTimeout(
+                  resolveVideoInfoStream(
+                    yt,
+                    videoId,
+                    client,
+                    expiresAtMs,
+                    activePoToken,
+                    allowHls
+                  ),
+                  CLIENT_ATTEMPT_TIMEOUT_MS
+                );
+                if (retry?.stream) {
+                  return retry.stream;
+                }
+              }
+            } catch {
+              // Continue to next InnerTube client
+            }
+          }
+        }
+        return null;
+      };
+
+      // When `forcePoToken` is set (after an upstream 403/410), skip non-PO mobile clients
+      // and resolve directly via TV / WebPO-backed fallback clients.
+      if (!options?.forcePoToken) {
+        // Race all fast non-PO clients in parallel (putting lastWorkingClient first) so a throttled client never stalls fallback.
+        const orderedFast = lastWorkingClient && FAST_CLIENTS.includes(lastWorkingClient)
+          ? [lastWorkingClient, ...FAST_CLIENTS.filter((c) => c !== lastWorkingClient)]
+          : [...FAST_CLIENTS];
+
+        const fastWinner = await raceFirstResolvedStream(
+          orderedFast.map(async (client) => ({
+            client,
+            stream: await trySingleClient(client),
+          }))
+        );
+
+        if (fastWinner) {
+          lastWorkingClient = fastWinner.client;
+          return fastWinner.stream;
         }
       }
-    }
+
+      // Fall back to TV first, then race WebPO clients in parallel so one stalled client doesn't delay playback.
+      const tvStream = await trySingleClient('TV');
+      if (tvStream) {
+        lastWorkingClient = 'TV';
+        return tvStream;
+      }
+
+      const poWinner = await raceFirstResolvedStream(
+        FALLBACK_CLIENTS.filter((c) => c !== 'TV').map(async (client) => ({
+          client,
+          stream: await trySingleClient(client),
+        }))
+      );
+      if (poWinner) {
+        lastWorkingClient = poWinner.client;
+        return poWinner.stream;
+      }
+
+      return null;
+    };
+
+    flightPromise = runExtraction().finally(() => {
+      inFlightExtractions.delete(dedupeKey);
+    });
+    inFlightExtractions.set(dedupeKey, flightPromise);
   }
 
-  return null;
+  try {
+    return await awaitWithAbort(flightPromise, signal);
+  } catch {
+    return null;
+  }
 }

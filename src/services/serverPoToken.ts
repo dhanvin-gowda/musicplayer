@@ -16,6 +16,7 @@ import {
 } from 'bgutils-js/webpo';
 import type Innertube from 'youtubei.js';
 
+import { fetchWithTimeout, withTimeout } from '@/services/asyncHelpers';
 import {
   fetchExternalPoToken,
   MINTER_TTL_MS,
@@ -24,6 +25,10 @@ import {
   type PoTokenProvider,
   type PoTokenResult,
 } from '@/services/poTokenShared';
+
+const POT_NETWORK_TIMEOUT_MS = 6000;
+const boundedFetch = (input: RequestInfo | URL, init?: RequestInit) =>
+  fetchWithTimeout(input, init, POT_NETWORK_TIMEOUT_MS);
 
 interface MinterSession {
   visitorData: string;
@@ -101,7 +106,7 @@ async function resolveVisitorData(yt: Innertube): Promise<string> {
   }
 
   try {
-    const res = await fetch(
+    const res = await boundedFetch(
       `https://www.youtube.com/youtubei/v1/visitor_id?key=${encodeURIComponent(yt.session.api_key)}`,
       {
         method: 'POST',
@@ -124,7 +129,7 @@ async function resolveVisitorData(yt: Innertube): Promise<string> {
   }
 
   try {
-    await yt.getBasicInfo('dQw4w9WgXcQ', { client: 'WEB' });
+    await withTimeout(yt.getBasicInfo('dQw4w9WgXcQ', { client: 'WEB' }), POT_NETWORK_TIMEOUT_MS);
     const fetched = yt.session?.context?.client?.visitorData;
     if (typeof fetched === 'string' && fetched.trim().length > 0) {
       return fetched.trim();
@@ -150,29 +155,34 @@ async function createServerMinter(
     const useYouTubeAPI = false;
 
     try {
-      const waaChallenge = await getChallenge({
-        requestKey: YT_WEB_REQUEST_KEY,
-        fetchFunction: fetch,
-        useYouTubeAPI: false,
-      });
-      program = waaChallenge.program;
-      globalName = waaChallenge.globalName;
-      interpreterJavascript =
-        waaChallenge.interpreterJavascript
-          ?.privateDoNotAccessOrElseSafeScriptWrappedValue;
+      const waaChallenge = await withTimeout(
+        getChallenge({
+          requestKey: YT_WEB_REQUEST_KEY,
+          fetchFunction: boundedFetch,
+          useYouTubeAPI: false,
+        }),
+        POT_NETWORK_TIMEOUT_MS
+      );
+      if (waaChallenge) {
+        program = waaChallenge.program;
+        globalName = waaChallenge.globalName;
+        interpreterJavascript =
+          waaChallenge.interpreterJavascript
+            ?.privateDoNotAccessOrElseSafeScriptWrappedValue;
 
-      if (
-        !interpreterJavascript &&
-        waaChallenge.interpreterUrl
-          ?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue
-      ) {
-        const rawUrl =
+        if (
+          !interpreterJavascript &&
           waaChallenge.interpreterUrl
-            .privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
-        const fullUrl = rawUrl.startsWith('http') ? rawUrl : `https:${rawUrl}`;
-        const jsRes = await fetch(fullUrl);
-        if (jsRes.ok) {
-          interpreterJavascript = await jsRes.text();
+            ?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue
+        ) {
+          const rawUrl =
+            waaChallenge.interpreterUrl
+              .privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
+          const fullUrl = rawUrl.startsWith('http') ? rawUrl : `https:${rawUrl}`;
+          const jsRes = await boundedFetch(fullUrl);
+          if (jsRes.ok) {
+            interpreterJavascript = await jsRes.text();
+          }
         }
       }
     } catch {
@@ -181,10 +191,11 @@ async function createServerMinter(
 
     if (!program || !globalName || !interpreterJavascript) {
       try {
-        const challengeRes = await yt.getAttestationChallenge(
-          'ENGAGEMENT_TYPE_UNBOUND'
+        const challengeRes = await withTimeout(
+          yt.getAttestationChallenge('ENGAGEMENT_TYPE_UNBOUND'),
+          POT_NETWORK_TIMEOUT_MS
         );
-        const bg = challengeRes.bg_challenge;
+        const bg = challengeRes?.bg_challenge;
         if (bg?.program && bg?.global_name) {
           program = bg.program;
           globalName = bg.global_name;
@@ -196,7 +207,7 @@ async function createServerMinter(
             const fullUrl = scriptUrl.startsWith('http')
               ? scriptUrl
               : `https:${scriptUrl}`;
-            const jsRes = await fetch(fullUrl);
+            const jsRes = await boundedFetch(fullUrl);
             if (jsRes.ok) {
               interpreterJavascript = await jsRes.text();
             }
@@ -222,7 +233,7 @@ async function createServerMinter(
     const webPoSignalOutput: WebPoSignalOutput = [];
     const botguardResponse = await bgClient.snapshot({ webPoSignalOutput });
 
-    const integrityRes = await fetch(
+    const integrityRes = await boundedFetch(
       buildURL('GenerateIT', useYouTubeAPI),
       {
         method: 'POST',

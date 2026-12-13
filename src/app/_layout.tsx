@@ -18,6 +18,8 @@ import { PoTokenBridge } from '@/components/player/po-token-bridge';
 import { YouTubePlayerBridge } from '@/components/spotify/youtube-player-bridge';
 import { AppleColors } from '@/constants/apple-music-theme';
 import { startActivityTracking } from '@/services/activityHistoryService';
+import { warmSearchEngine } from '@/services/search-service';
+import { warmAudioEngine } from '@/services/youtubeAudioExtractor';
 import { useAuthStore } from '@/store/authStore';
 import { usePlayerStore } from '@/store/playerStore';
 
@@ -46,6 +48,8 @@ export default function RootLayout() {
   useEffect(() => {
     if (!jwtToken) return;
     void usePlayerStore.getState().initialize();
+    warmSearchEngine();
+    warmAudioEngine();
     const stopTracking = startActivityTracking();
     return () => {
       stopTracking();
