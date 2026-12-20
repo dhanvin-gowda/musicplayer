@@ -8,9 +8,8 @@ import {
 } from '@/services/audioService';
 import {
   invalidateCachedStream,
-  resolveEmbeddableVideoFallback,
   resolveStreamUrl,
-  warmTrackStream,
+  warmTrackStream
 } from '@/services/streamService';
 import {
   deleteStoredUserSong,
@@ -167,76 +166,6 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
           'YouTube embed playback is disabled by the track owner.';
         const failedVideoId = state.currentTrack.youtubeVideoId;
 
-        if (failedVideoId && fallbackAttemptedTrackId !== state.currentTrack.id) {
-          fallbackAttemptedTrackId = state.currentTrack.id;
-          const requestSeq = ++activeRequestSeq;
-          if (activeAbortController) {
-            activeAbortController.abort();
-          }
-          const controller = new AbortController();
-          activeAbortController = controller;
-
-          set({
-            isResolving: true,
-            isBuffering: true,
-            isPlaying: false,
-            playbackStatus: 'resolving',
-            error: null,
-          });
-
-          void resolveEmbeddableVideoFallback(
-            state.currentTrack,
-            failedVideoId,
-            controller.signal
-          )
-            .then(async (alt) => {
-              if (controller.signal.aborted || requestSeq !== activeRequestSeq) {
-                return;
-              }
-              if (!alt) {
-                set({
-                  isResolving: false,
-                  isBuffering: false,
-                  isPlaying: false,
-                  playbackStatus: 'error',
-                  error: readableMsg,
-                });
-                return;
-              }
-              await audioService.loadAndPlay(
-                {
-                  kind: alt.kind,
-                  streamUrl: alt.streamUrl,
-                  headers: alt.headers,
-                  youtubeVideoId: alt.youtubeVideoId,
-                  trackId: state.currentTrack.id,
-                },
-                toLockScreenMetadata(state.currentTrack),
-                get().volume
-              );
-              if (controller.signal.aborted || requestSeq !== activeRequestSeq) {
-                return;
-              }
-              set({
-                isResolving: false,
-                hasLoadedStream: true,
-                playbackStatus: 'buffering',
-              });
-            })
-            .catch(() => {
-              if (controller.signal.aborted || requestSeq !== activeRequestSeq) {
-                return;
-              }
-              set({
-                isResolving: false,
-                isBuffering: false,
-                isPlaying: false,
-                playbackStatus: 'error',
-                error: readableMsg,
-              });
-            });
-          return;
-        }
 
         set({
           isPlaying: false,
@@ -373,7 +302,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         audioService
           .seek(0)
           .then(() => audioService.resume())
-          .catch(() => {});
+          .catch(() => { });
         return;
       }
 

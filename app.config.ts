@@ -1,3 +1,4 @@
+
 import type { ConfigContext, ExpoConfig } from 'expo/config';
 
 const REQUIRED_PLUGINS = ['expo-asset', 'expo-status-bar'] as const;
@@ -24,7 +25,14 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     ...config,
     name: config.name ?? 'MusicPlayer',
     slug: config.slug ?? 'MusicPlayer',
+
+    android: {
+      ...config.android,
+      package: 'com.dhanvingowda.musicplayer',
+    },
+
     plugins: withRequiredPlugins(existingPlugins),
+
     extra: {
       ...config.extra,
       jamendoClientId:
@@ -46,4 +54,3 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     },
   };
 };
-

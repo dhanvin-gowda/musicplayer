@@ -50,6 +50,20 @@
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
+    },
+    "extra": {
+      "jamendoClientId": "",
+      "potProviderUrl": "",
+      "supabaseUrl": "",
+      "supabasePublishableKey": "",
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "50b0cc03-48d6-4e15-9ce4-8cfb9e010e8f"
+      }
     }
   }
 }
